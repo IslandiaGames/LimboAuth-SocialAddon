@@ -17,7 +17,6 @@
 
 package net.elytrium.limboauth.socialaddon;
 
-import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -28,6 +27,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Predicate;
@@ -99,36 +99,63 @@ final class StaffGroupSync {
   }
 
   void apply(JsonObject snapshot) {
+    var desiredPlayers = parseSnapshot(snapshot);
     LuckPerms api = LuckPermsProvider.get();
-    // Parse the entire successful response before removing obsolete memberships.
-    var desiredPlayers = new HashMap<UUID, JsonArray>();
-    for (var entry : snapshot.entrySet()) {
-      desiredPlayers.put(UUID.fromString(entry.getKey()), entry.getValue().getAsJsonArray());
-    }
     var actual = api.getUserManager().searchAll(NodeMatcher.keyStartsWith("group." + PREFIX)).join();
-    var empty = new JsonArray();
     for (UUID id : actual.keySet()) {
-      desiredPlayers.putIfAbsent(id, empty);
+      desiredPlayers.putIfAbsent(id, List.of());
     }
     Set<String> prepared = new HashSet<>();
     Set<String> managed = new HashSet<>();
+    RuntimeException firstFailure = null;
     for (var entry : desiredPlayers.entrySet()) {
       try {
         this.syncUser(api, entry.getKey(), entry.getValue(), actual.getOrDefault(entry.getKey(), List.of()), prepared, managed);
       } catch (RuntimeException failure) {
-        LOGGER.warn("Staff group synchronization failed for {}: {}", entry.getKey(), failure.getClass().getSimpleName());
+        if (firstFailure == null) {
+          firstFailure = failure;
+        }
       }
     }
     this.updates.publish(api);
+    if (firstFailure != null) {
+      throw new IllegalStateException("Staff assignment synchronization failed", firstFailure);
+    }
   }
 
-  private void syncUser(LuckPerms api, UUID id, JsonArray groups, Collection<Node> actual, Set<String> prepared, Set<String> managed) {
-    Set<String> desired = new HashSet<>();
-    for (var value : groups) {
-      String name = value.getAsString();
-      if (!assignable(name)) {
-        throw new IllegalStateException("Invalid Staff group");
+  private static Map<UUID, List<String>> parseSnapshot(JsonObject snapshot) {
+    if (snapshot == null) {
+      throw new IllegalArgumentException("Missing Staff group snapshot");
+    }
+    // A malformed response must not revoke grants belonging to otherwise valid players.
+    var players = new HashMap<UUID, List<String>>();
+    for (var entry : snapshot.entrySet()) {
+      UUID id;
+      try {
+        id = UUID.fromString(entry.getKey());
+      } catch (IllegalArgumentException failure) {
+        throw new IllegalArgumentException("Invalid Staff player id");
       }
+      if (!id.toString().equalsIgnoreCase(entry.getKey()) || !entry.getValue().isJsonArray()) {
+        throw new IllegalArgumentException("Invalid Staff group snapshot");
+      }
+      var groups = new ArrayList<String>();
+      for (var value : entry.getValue().getAsJsonArray()) {
+        if (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString() || !assignable(value.getAsString())) {
+          throw new IllegalArgumentException("Invalid Staff group");
+        }
+        groups.add(value.getAsString());
+      }
+      if (players.putIfAbsent(id, List.copyOf(groups)) != null) {
+        throw new IllegalArgumentException("Duplicate Staff player id");
+      }
+    }
+    return players;
+  }
+
+  private void syncUser(LuckPerms api, UUID id, List<String> groups, Collection<Node> actual, Set<String> prepared, Set<String> managed) {
+    Set<String> desired = new HashSet<>();
+    for (String name : groups) {
       if (prepared.contains(name) || this.ensureGroup(api, name)) {
         prepared.add(name);
         String wrapper = wrapperName(name);
@@ -150,11 +177,10 @@ final class StaffGroupSync {
       return;
     }
     var user = api.getUserManager().loadUser(id).join();
-    boolean changed = this.updateUser(user, desired, isManaged);
-    if (changed) {
-      api.getUserManager().saveUser(user).join();
-      this.updates.userSaved(user);
-    }
+    this.updateUser(user, desired, isManaged);
+    // Storage still differs after a failed save even if the cached User already changed.
+    api.getUserManager().saveUser(user).join();
+    this.updates.userSaved(user);
   }
 
   static boolean alreadyApplied(Collection<? extends Node> nodes, Set<String> desired, Predicate<String> managed) {

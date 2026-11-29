@@ -19,6 +19,7 @@ package net.elytrium.limboauth.socialaddon;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParseException;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import com.velocitypowered.api.event.PostOrder;
@@ -36,6 +37,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.sql.SQLException;
+import java.time.Clock;
 import java.time.Duration;
 import java.util.Base64;
 import java.util.List;
@@ -77,6 +79,7 @@ public final class GameIdentity implements AutoCloseable {
   private final GameAdmission admission;
   private final Map<String, Binding> bindings = new ConcurrentHashMap<>();
   private final StaffGroupSync groups = new StaffGroupSync();
+  private final StaffGroupSyncLog groupLog = new StaffGroupSyncLog(LOGGER, Clock.systemUTC());
   private final HttpServer server;
 
   private record Binding(String nick, String field, long id, long until) { }
@@ -360,23 +363,40 @@ public final class GameIdentity implements AutoCloseable {
         expired.addProperty("state", "expired");
         return expired;
       }
-      if (result.statusCode() / 100 != 2) {
-        throw new IllegalStateException("Identity service unavailable");
+      if (result.statusCode() / 100 != 2 || "groups".equals(action) && result.statusCode() != 200) {
+        throw new IdentityRequestException(action, "http_" + result.statusCode());
       }
-      return result.body().isBlank() ? new JsonObject() : JSON.fromJson(result.body(), JsonObject.class);
+      if (result.body().isBlank() && !"groups".equals(action)) {
+        return new JsonObject();
+      }
+      JsonObject response;
+      try {
+        response = JSON.fromJson(result.body(), JsonObject.class);
+      } catch (JsonParseException | IllegalStateException failure) {
+        throw new IdentityRequestException(action, "invalid_response", failure);
+      }
+      // Only an explicit JSON object can revoke all managed Staff assignments.
+      if (response == null) {
+        throw new IdentityRequestException(action, "invalid_response");
+      }
+      return response;
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
-      throw new IllegalStateException("Identity request interrupted", interrupted);
+      throw new IdentityRequestException(action, "interrupted", interrupted);
     } catch (IOException failure) {
-      throw new IllegalStateException("Identity service unavailable", failure);
+      throw new IdentityRequestException(action, "io_" + failure.getClass().getSimpleName(), failure);
     }
   }
 
   private void syncGroups() {
+    String stage = "fetch";
     try {
-      this.groups.apply(this.post("groups", Map.of()));
+      JsonObject snapshot = this.post("groups", Map.of());
+      stage = "apply";
+      this.groups.apply(snapshot);
+      this.groupLog.recovered();
     } catch (RuntimeException failure) {
-      LOGGER.warn("Staff group synchronization failed: {}", failure.getClass().getSimpleName());
+      this.groupLog.failed(stage, failure);
     }
   }
 
