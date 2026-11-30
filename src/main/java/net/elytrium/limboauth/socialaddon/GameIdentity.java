@@ -85,6 +85,10 @@ public final class GameIdentity implements AutoCloseable {
   private final StaffGroupSyncLog groupLog = new StaffGroupSyncLog(LOGGER, Clock.systemUTC());
   private final HttpServer server;
 
+  private enum Verification {
+    TOTP_REQUIRED
+  }
+
   private record Binding(String nick, String field, long id, long until) { }
 
   GameIdentity(Addon addon, LimboAuth auth, Dao<SocialPlayer, String> socials, LimboFactory limbo, String key,
@@ -160,6 +164,11 @@ public final class GameIdentity implements AutoCloseable {
       try {
         JsonObject body = JSON.fromJson(new String(data, StandardCharsets.UTF_8), JsonObject.class);
         Object result = this.execute(exchange.getRequestURI().getPath(), body);
+        if (result == Verification.TOTP_REQUIRED) {
+          exchange.getResponseHeaders().set("Cache-Control", "no-store");
+          exchange.sendResponseHeaders(428, -1);
+          return;
+        }
         byte[] bytes = JSON.toJson(result).getBytes(StandardCharsets.UTF_8);
         exchange.getResponseHeaders().set("Content-Type", "application/json");
         exchange.getResponseHeaders().set("Cache-Control", "no-store");
@@ -203,6 +212,9 @@ public final class GameIdentity implements AutoCloseable {
     var player = this.auth.getPlayerDao().queryForId(nick);
     if (player == null || player.getUuid() == null || player.getUuid().isBlank()) {
       if ("/v1/verify".equals(path) || "/v1/account".equals(path)) {
+        if ("/v1/verify".equals(path)) {
+          LOGGER.info("Identity credential verification rejected nickname={} reason={}", nick, player == null ? "account_not_found" : "uuid_missing");
+        }
         return null;
       }
       throw new IllegalArgumentException();
@@ -212,11 +224,23 @@ public final class GameIdentity implements AutoCloseable {
       if ("/v1/verify".equals(path)) {
         String pass = body.get("password").getAsString();
         String totp = player.getTotpToken();
-        if (pass.isEmpty() || pass.length() > 128 || player.getHash().isEmpty() || social != null && social.isBlocked()
-            || !AuthSessionHandler.checkPassword(pass, player, this.auth.getPlayerDao())
-            || totp != null && !totp.isEmpty() && !AuthSessionHandler.TOTP_CODE_VERIFIER.isValidCode(totp, body.get("code").getAsString())) {
-          return null;
+        String reason = null;
+        if (pass.isEmpty() || pass.length() > 128) {
+          reason = "invalid_password_length";
+        } else if (player.getHash() == null || player.getHash().isEmpty()) {
+          reason = "password_not_set";
+        } else if (social != null && social.isBlocked()) {
+          reason = "social_blocked";
+        } else if (!AuthSessionHandler.checkPassword(pass, player, this.auth.getPlayerDao())) {
+          reason = "password_mismatch";
+        } else if (totp != null && !totp.isEmpty() && !AuthSessionHandler.TOTP_CODE_VERIFIER.isValidCode(totp, body.get("code").getAsString())) {
+          reason = "totp_required_or_invalid";
         }
+        if (reason != null) {
+          LOGGER.info("Identity credential verification rejected nickname={} game={} reason={}", nick, player.getUuid(), reason);
+          return "totp_required_or_invalid".equals(reason) ? Verification.TOTP_REQUIRED : null;
+        }
+        LOGGER.info("Identity credential verification passed nickname={} game={}", nick, player.getUuid());
       }
       return Map.of("id", player.getUuid(), "nickname", player.getNickname(), "socialProtection", social != null && social.isTotpEnabled(),
           "hasSocial", hasSocial(social));
@@ -226,9 +250,13 @@ public final class GameIdentity implements AutoCloseable {
     }
     switch (path) {
       case "/v1/notify" -> {
-        if (social != null) {
-          this.addon.getSocialManager().broadcastMessage(social, body.get("message").getAsString());
+        if (!hasSocial(social)) {
+          throw new IllegalArgumentException("No linked social channel");
         }
+        if (!this.addon.getSocialManager().canDeliver(social)) {
+          throw new IllegalStateException("No available social provider");
+        }
+        this.addon.getSocialManager().broadcastMessage(social, body.get("message").getAsString());
       }
       case "/v1/validate-password" -> this.validatePassword(body.get("password").getAsString());
       case "/v1/reset" -> {

@@ -73,7 +73,13 @@ class GameIdentityTest {
       assertThat(verify(bridge, KEY, "correct-game-password").body()).isEqualTo("null");
       social.setBlocked(false);
       account.setTotpToken("JBSWY3DPEHPK3PXP");
-      assertThat(verify(bridge, KEY, "correct-game-password").body()).isEqualTo("null");
+      assertThat(verify(bridge, KEY, "correct-game-password").statusCode()).isEqualTo(428);
+      assertThat(verify(bridge, KEY, "wrong-password").body()).isEqualTo("null");
+      account.setTotpToken("");
+      when(socials.queryForId("playerone")).thenReturn(null);
+      var withoutSocial = verify(bridge, KEY, "correct-game-password");
+      assertThat(withoutSocial.statusCode()).isEqualTo(200);
+      assertThat(JsonParser.parseString(withoutSocial.body()).getAsJsonObject().get("hasSocial").getAsBoolean()).isFalse();
     }
   }
 
