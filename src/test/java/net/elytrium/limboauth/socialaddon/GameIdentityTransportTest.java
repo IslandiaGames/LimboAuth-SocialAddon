@@ -19,8 +19,15 @@ package net.elytrium.limboauth.socialaddon;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 
+import com.google.gson.JsonObject;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
@@ -28,9 +35,16 @@ import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.net.InetSocketAddress;
 import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import net.elytrium.limboapi.api.LimboFactory;
 import net.elytrium.limboauth.LimboAuth;
@@ -45,6 +59,56 @@ class GameIdentityTransportTest {
   private static final String KEY = "test-only-identity-service-key-00000000";
   private static final String SECRET = "upstream-private-response-fixture";
   private static final String PLAYER = "452044ba-63ad-4ee6-8383-4020cab4f9a3";
+
+  @Test
+  void explicit_sync_requires_the_service_key_and_a_nonempty_bounded_recipient_list() throws Exception {
+    var groups = mock(StaffGroupSync.class);
+    try (var fixture = new Fixture(groups); var client = HttpClient.newHttpClient()) {
+      var denied = client.send(fixture.syncRequest("wrong", "{\"recipients\":[\"" + PLAYER + "\"]}"), HttpResponse.BodyHandlers.ofString());
+      assertThat(denied.statusCode()).isEqualTo(403);
+      var empty = client.send(fixture.syncRequest(KEY, "{\"recipients\":[]}"), HttpResponse.BodyHandlers.ofString());
+      assertThat(empty.statusCode()).isEqualTo(422);
+      var duplicate = client.send(fixture.syncRequest(KEY, "{\"recipients\":[\"" + PLAYER + "\",\"" + PLAYER + "\"]}"),
+          HttpResponse.BodyHandlers.ofString());
+      assertThat(duplicate.statusCode()).isEqualTo(422);
+      verifyNoInteractions(groups);
+    }
+  }
+
+  @Test
+  void explicit_sync_acks_only_after_the_saved_group_is_applied() throws Exception {
+    var groups = mock(StaffGroupSync.class);
+    var applying = new CountDownLatch(1);
+    var finish = new CountDownLatch(1);
+    doAnswer(call -> {
+      applying.countDown();
+      assertThat(finish.await(5, TimeUnit.SECONDS)).isTrue();
+      return null;
+    }).when(groups).apply(any(JsonObject.class), eq(Set.of(UUID.fromString(PLAYER))));
+    try (var fixture = new Fixture(groups); var client = HttpClient.newHttpClient()) {
+      var response = client.sendAsync(fixture.syncRequest(KEY, "{\"recipients\":[\"" + PLAYER + "\"]}"), HttpResponse.BodyHandlers.ofString());
+      try {
+        assertThat(applying.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(response.isDone()).isFalse();
+      } finally {
+        finish.countDown();
+      }
+      assertThat(response.get(5, TimeUnit.SECONDS).statusCode()).isEqualTo(200);
+      assertThat(response.get().body()).isEqualTo("true");
+      verify(groups).apply(any(JsonObject.class), eq(Set.of(UUID.fromString(PLAYER))));
+    }
+  }
+
+  @Test
+  void failed_explicit_sync_returns_unavailable_and_the_next_request_can_retry() throws Exception {
+    var groups = mock(StaffGroupSync.class);
+    doThrow(new IllegalStateException("storage unavailable")).doNothing().when(groups).apply(any(JsonObject.class), any());
+    try (var fixture = new Fixture(groups); var client = HttpClient.newHttpClient()) {
+      var request = fixture.syncRequest(KEY, "{\"recipients\":[\"" + PLAYER + "\"]}");
+      assertThat(client.send(request, HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(503);
+      assertThat(client.send(request, HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(200);
+    }
+  }
 
   @Test
   void reports_http_status_without_exposing_remote_bodies_or_service_credentials() throws Exception {
@@ -145,10 +209,10 @@ class GameIdentityTransportTest {
   }
 
   @SuppressWarnings("unchecked")
-  private static GameIdentity bridge(URI service) throws IOException {
+  private static GameIdentity bridge(URI service, StaffGroupSync groups) throws IOException {
     var socials = (Dao<SocialPlayer, String>) mock(Dao.class);
     return new GameIdentity(mock(Addon.class), mock(LimboAuth.class), socials, mock(LimboFactory.class), KEY, service,
-        "https://islandia.test/account/", new InetSocketAddress("127.0.0.1", 0));
+        "https://islandia.test/account/", new InetSocketAddress("127.0.0.1", 0), groups);
   }
 
   private record Response(int status, String body) { }
@@ -160,15 +224,24 @@ class GameIdentityTransportTest {
     private final AtomicReference<Response> response = new AtomicReference<>(new Response(200, "{}"));
 
     private Fixture() throws IOException {
+      this(new StaffGroupSync());
+    }
+
+    private Fixture(StaffGroupSync groups) throws IOException {
       this.service = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
       this.service.createContext("/internal/identity/", this::exchange);
       try {
-        this.identity = bridge(URI.create("http://127.0.0.1:" + this.service.getAddress().getPort()));
+        this.identity = bridge(URI.create("http://127.0.0.1:" + this.service.getAddress().getPort()), groups);
         this.service.start();
       } catch (IOException | RuntimeException failure) {
         this.service.stop(0);
         throw failure;
       }
+    }
+
+    private HttpRequest syncRequest(String key, String body) {
+      return HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + this.identity.port() + "/v1/groups/sync"))
+          .header("Authorization", "Bearer " + key).POST(HttpRequest.BodyPublishers.ofString(body)).build();
     }
 
     private void respond(int status, String body) {

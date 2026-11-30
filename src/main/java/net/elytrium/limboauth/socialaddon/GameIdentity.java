@@ -40,9 +40,12 @@ import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.Base64;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
@@ -78,7 +81,7 @@ public final class GameIdentity implements AutoCloseable {
   private final ThreadPoolExecutor requests = new ThreadPoolExecutor(2, 6, 30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(24));
   private final GameAdmission admission;
   private final Map<String, Binding> bindings = new ConcurrentHashMap<>();
-  private final StaffGroupSync groups = new StaffGroupSync();
+  private final StaffGroupSync groups;
   private final StaffGroupSyncLog groupLog = new StaffGroupSyncLog(LOGGER, Clock.systemUTC());
   private final HttpServer server;
 
@@ -86,12 +89,18 @@ public final class GameIdentity implements AutoCloseable {
 
   GameIdentity(Addon addon, LimboAuth auth, Dao<SocialPlayer, String> socials, LimboFactory limbo, String key,
                URI service, String accountUrl, InetSocketAddress address) throws IOException {
+    this(addon, auth, socials, limbo, key, service, accountUrl, address, new StaffGroupSync());
+  }
+
+  GameIdentity(Addon addon, LimboAuth auth, Dao<SocialPlayer, String> socials, LimboFactory limbo, String key,
+               URI service, String accountUrl, InetSocketAddress address, StaffGroupSync groups) throws IOException {
     this.addon = addon;
     this.auth = auth;
     this.socials = socials;
     this.key = key;
     this.service = service;
     this.accountUrl = accountUrl;
+    this.groups = groups;
     this.admission = new GameAdmission(this, auth, limbo, this.worker);
     this.server = HttpServer.create(address, 16);
     this.server.setExecutor(this.requests);
@@ -166,6 +175,24 @@ public final class GameIdentity implements AutoCloseable {
   }
 
   private Object execute(String path, JsonObject body) throws SQLException {
+    if ("/v1/groups/sync".equals(path)) {
+      var recipients = body.getAsJsonArray("recipients");
+      if (recipients == null || recipients.size() == 0 || recipients.size() > 100) {
+        throw new IllegalArgumentException("Invalid synchronization recipients");
+      }
+      var ids = new HashSet<UUID>();
+      for (var recipient : recipients) {
+        if (!recipient.isJsonPrimitive() || !recipient.getAsJsonPrimitive().isString()) {
+          throw new IllegalArgumentException("Invalid synchronization recipient");
+        }
+        UUID id = UUID.fromString(recipient.getAsString());
+        if (!id.toString().equalsIgnoreCase(recipient.getAsString()) || !ids.add(id)) {
+          throw new IllegalArgumentException("Duplicate synchronization recipient");
+        }
+      }
+      this.synchronizeGroups(Set.copyOf(ids), true);
+      return true;
+    }
     if ("/v1/group".equals(path)) {
       return this.groups.exists(body.get("name").getAsString());
     }
@@ -389,14 +416,23 @@ public final class GameIdentity implements AutoCloseable {
   }
 
   private void syncGroups() {
+    this.synchronizeGroups(Set.of(), false);
+  }
+
+  private synchronized void synchronizeGroups(Set<UUID> recipients, boolean requireSuccess) {
+    // Hold the lock while fetching as well: an older periodic snapshot must never
+    // overwrite a completed, explicitly requested synchronization.
     String stage = "fetch";
     try {
       JsonObject snapshot = this.post("groups", Map.of());
       stage = "apply";
-      this.groups.apply(snapshot);
+      this.groups.apply(snapshot, recipients);
       this.groupLog.recovered();
     } catch (RuntimeException failure) {
       this.groupLog.failed(stage, failure);
+      if (requireSuccess) {
+        throw failure;
+      }
     }
   }
 

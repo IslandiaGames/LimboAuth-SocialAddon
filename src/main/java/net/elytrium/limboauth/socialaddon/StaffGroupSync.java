@@ -79,7 +79,7 @@ final class StaffGroupSync {
       try {
         var service = api.getMessagingService();
         if (service.isEmpty()) {
-          return;
+          throw new IllegalStateException("LuckPerms messaging is unavailable");
         }
         MessagingService messenger = service.get();
         if (updateAll) {
@@ -99,10 +99,17 @@ final class StaffGroupSync {
   }
 
   void apply(JsonObject snapshot) {
+    this.apply(snapshot, Set.of());
+  }
+
+  void apply(JsonObject snapshot, Set<UUID> recipients) {
     var desiredPlayers = parseSnapshot(snapshot);
     LuckPerms api = LuckPermsProvider.get();
     var actual = api.getUserManager().searchAll(NodeMatcher.keyStartsWith("group." + PREFIX)).join();
-    for (UUID id : actual.keySet()) {
+    if (!recipients.isEmpty()) {
+      desiredPlayers.keySet().retainAll(recipients);
+    }
+    for (UUID id : recipients.isEmpty() ? actual.keySet() : recipients) {
       desiredPlayers.putIfAbsent(id, List.of());
     }
     Set<String> prepared = new HashSet<>();
@@ -156,12 +163,14 @@ final class StaffGroupSync {
   private void syncUser(LuckPerms api, UUID id, List<String> groups, Collection<Node> actual, Set<String> prepared, Set<String> managed) {
     Set<String> desired = new HashSet<>();
     for (String name : groups) {
-      if (prepared.contains(name) || this.ensureGroup(api, name)) {
-        prepared.add(name);
-        String wrapper = wrapperName(name);
-        managed.add(wrapper);
-        desired.add(wrapper);
+      if (!prepared.contains(name) && !this.ensureGroup(api, name)) {
+        // An unavailable destination must retain the previous grant and remain pending.
+        throw new IllegalStateException("Cannot prepare Staff group " + name);
       }
+      prepared.add(name);
+      String wrapper = wrapperName(name);
+      managed.add(wrapper);
+      desired.add(wrapper);
     }
     Predicate<String> isManaged = name -> {
       if (managed.contains(name)) {

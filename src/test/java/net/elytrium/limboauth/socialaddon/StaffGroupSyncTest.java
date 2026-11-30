@@ -203,12 +203,44 @@ class StaffGroupSyncTest {
     updates.userSaved(user);
     assertThatThrownBy(() -> updates.publish(api)).isInstanceOf(IllegalStateException.class);
     when(api.getMessagingService()).thenReturn(Optional.empty());
-    updates.publish(api);
+    assertThatThrownBy(() -> updates.publish(api)).isInstanceOf(IllegalStateException.class);
     when(api.getMessagingService()).thenReturn(Optional.of(messenger));
     updates.publish(api);
     updates.publish(api);
     verify(messenger).pushUpdate();
     verify(messenger).pushUserUpdate(user);
+  }
+
+  @Test
+  void missing_requested_group_preserves_the_previous_grant_and_does_not_acknowledge_delivery() {
+    var previous = parent("islandia-staff-mvp");
+    var player = new StoredPlayer(List.of(previous));
+    player.group("islandia-staff-mvp", true);
+    var snapshot = new JsonObject();
+    snapshot.add(player.id.toString(), JsonParser.parseString("[\"missing\"]"));
+    try (var provider = mockStatic(LuckPermsProvider.class)) {
+      provider.when(LuckPermsProvider::get).thenReturn(player.api);
+      assertThatThrownBy(() -> new StaffGroupSync().apply(snapshot, Set.of(player.id))).isInstanceOf(IllegalStateException.class);
+      assertThat(player.stored).containsExactly(previous);
+      verify(player.users, never()).saveUser(player.user);
+    }
+  }
+
+  @Test
+  void explicit_delivery_ignores_unrelated_invalid_destinations_and_keeps_other_players_untouched() {
+    var player = new StoredPlayer(List.of());
+    player.group("default", false);
+    player.group("islandia-staff-default", true);
+    var snapshot = new JsonObject();
+    snapshot.add(player.id.toString(), JsonParser.parseString("[\"default\"]"));
+    snapshot.add(UUID.randomUUID().toString(), JsonParser.parseString("[\"missing\"]"));
+    try (var provider = mockStatic(LuckPermsProvider.class)) {
+      provider.when(LuckPermsProvider::get).thenReturn(player.api);
+      new StaffGroupSync().apply(snapshot, Set.of(player.id));
+      assertThat(player.stored).hasSize(1);
+      verify(player.users).loadUser(player.id);
+      verify(player.users).saveUser(player.user);
+    }
   }
 
   @Test

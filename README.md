@@ -1,7 +1,7 @@
 # Islandia SocialAddon
 
 Fork of Elytrium LimboAuth SocialAddon, based on commit
-`1bd5d1a332f4ffc42bc1c84299e4c00cbab7093d`. Version: `1.0.11-islandia.11`.
+`1bd5d1a332f4ffc42bc1c84299e4c00cbab7093d`. Version: `1.0.11-islandia.12`.
 
 ## Build and verification
 
@@ -169,7 +169,7 @@ The existing mock tests do not establish an end-to-end login latency improvement
 
 Build the fork with the pinned wrapper using JDK 21:
 `bash gradlew test check shadowJar`. Copy
-`build/libs/LimboAuth-SocialAddon-1.0.11-islandia.11.jar` into the disposable Velocity
+`build/libs/LimboAuth-SocialAddon-1.0.11-islandia.12.jar` into the disposable Velocity
 template's `plugins` directory, together with the matching SocialAddon config.
 The selector checks the actual plugin ID/version before removing previous copies.
 Changing source/version files alone does not update the deployed plugin. A
@@ -184,6 +184,15 @@ shared identity key and the private Docker-network endpoint
 `http://islandia-staff:8080/internal/identity/groups`. Never expose that private
 endpoint or disable its authentication to work around an integration failure. Optional provider warnings remain
 warnings; artifact identity checks and mandatory 2FA remain enforced.
+
+Staff confirms individual privilege delivery through authenticated
+`POST /v1/groups/sync` after committing its desired state and suppressing the
+previous rank. The request contains at most 100 recipient UUIDs. The addon reads
+the authoritative Staff snapshot and synchronizes only those recipients before
+acknowledging success. Explicit delivery and the periodic recovery share one lock
+covering both snapshot retrieval and application, so an older poll cannot overwrite
+an acknowledged update. Missing target groups, failed persistence or unavailable
+LuckPerms messaging leave delivery pending for retry.
 
 ## License
 
