@@ -44,7 +44,7 @@ class GameIdentityTest {
 
   @Test
   @SuppressWarnings("unchecked")
-  void verifies_the_persisted_game_password_and_honours_account_block_and_native_totp() throws Exception {
+  void verifies_password_and_social_protection_without_an_authenticator_code() throws Exception {
     var auth = mock(LimboAuth.class);
     var accounts = (Dao<RegisteredPlayer, String>) mock(Dao.class);
     when(auth.getPlayerDao()).thenReturn(accounts);
@@ -69,11 +69,18 @@ class GameIdentityTest {
       assertThat(player.get("id").getAsString()).isEqualTo(id);
       assertThat(player.get("hasSocial").getAsBoolean()).isTrue();
       assertThat(player.has("password")).isFalse();
+      social.setTotpEnabled(true);
+      var protectedPlayer = verify(bridge, KEY, "correct-game-password");
+      assertThat(protectedPlayer.statusCode()).isEqualTo(200);
+      assertThat(JsonParser.parseString(protectedPlayer.body()).getAsJsonObject().get("socialProtection").getAsBoolean()).isTrue();
       social.setBlocked(true);
       assertThat(verify(bridge, KEY, "correct-game-password").body()).isEqualTo("null");
       social.setBlocked(false);
       account.setTotpToken("JBSWY3DPEHPK3PXP");
-      assertThat(verify(bridge, KEY, "correct-game-password").statusCode()).isEqualTo(428);
+      var unexpectedNativeToken = verify(bridge, KEY, "correct-game-password");
+      assertThat(unexpectedNativeToken.statusCode()).isEqualTo(200);
+      assertThat(unexpectedNativeToken.body()).isEqualTo("null");
+      assertThat(account.getTotpToken()).isEqualTo("JBSWY3DPEHPK3PXP");
       assertThat(verify(bridge, KEY, "wrong-password").body()).isEqualTo("null");
       account.setTotpToken("");
       when(socials.queryForId("playerone")).thenReturn(null);
@@ -84,7 +91,7 @@ class GameIdentityTest {
   }
 
   private static HttpResponse<String> verify(GameIdentity bridge, String key, String pass) throws Exception {
-    String body = new Gson().toJson(Map.of("nickname", "PlayerOne", "password", pass, "code", ""));
+    String body = new Gson().toJson(Map.of("nickname", "PlayerOne", "password", pass));
     var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + bridge.port() + "/v1/verify"))
         .header("Authorization", "Bearer " + key).header("Content-Type", "application/json")
         .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8)).build();

@@ -85,10 +85,6 @@ public final class GameIdentity implements AutoCloseable {
   private final StaffGroupSyncLog groupLog = new StaffGroupSyncLog(LOGGER, Clock.systemUTC());
   private final HttpServer server;
 
-  private enum Verification {
-    TOTP_REQUIRED
-  }
-
   private record Binding(String nick, String field, long id, long until) { }
 
   GameIdentity(Addon addon, LimboAuth auth, Dao<SocialPlayer, String> socials, LimboFactory limbo, String key,
@@ -164,11 +160,6 @@ public final class GameIdentity implements AutoCloseable {
       try {
         JsonObject body = JSON.fromJson(new String(data, StandardCharsets.UTF_8), JsonObject.class);
         Object result = this.execute(exchange.getRequestURI().getPath(), body);
-        if (result == Verification.TOTP_REQUIRED) {
-          exchange.getResponseHeaders().set("Cache-Control", "no-store");
-          exchange.sendResponseHeaders(428, -1);
-          return;
-        }
         byte[] bytes = JSON.toJson(result).getBytes(StandardCharsets.UTF_8);
         exchange.getResponseHeaders().set("Content-Type", "application/json");
         exchange.getResponseHeaders().set("Cache-Control", "no-store");
@@ -233,12 +224,13 @@ public final class GameIdentity implements AutoCloseable {
           reason = "social_blocked";
         } else if (!AuthSessionHandler.checkPassword(pass, player, this.auth.getPlayerDao())) {
           reason = "password_mismatch";
-        } else if (totp != null && !totp.isEmpty() && !AuthSessionHandler.TOTP_CODE_VERIFIER.isValidCode(totp, body.get("code").getAsString())) {
-          reason = "totp_required_or_invalid";
+        } else if (totp != null && !totp.isEmpty()) {
+          // Islandia disables native TOTP. Never bypass an unexpected existing credential.
+          reason = "unexpected_native_totp";
         }
         if (reason != null) {
           LOGGER.info("Identity credential verification rejected nickname={} game={} reason={}", nick, player.getUuid(), reason);
-          return "totp_required_or_invalid".equals(reason) ? Verification.TOTP_REQUIRED : null;
+          return null;
         }
         LOGGER.info("Identity credential verification passed nickname={} game={}", nick, player.getUuid());
       }
@@ -264,9 +256,6 @@ public final class GameIdentity implements AutoCloseable {
         this.validatePassword(password);
         var update = this.auth.getPlayerDao().updateBuilder();
         update.updateColumnValue(RegisteredPlayer.HASH_FIELD, RegisteredPlayer.genHash(password));
-        if (body.get("clearSocial").getAsBoolean()) {
-          update.updateColumnValue(RegisteredPlayer.TOTP_TOKEN_FIELD, "");
-        }
         update.where().eq(RegisteredPlayer.LOWERCASE_NICKNAME_FIELD, nick).and().eq(RegisteredPlayer.UUID_FIELD, player.getUuid());
         if (update.update() != 1) {
           throw new IllegalArgumentException();
