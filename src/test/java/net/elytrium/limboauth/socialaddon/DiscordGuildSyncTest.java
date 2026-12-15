@@ -137,6 +137,60 @@ class DiscordGuildSyncTest {
   }
 
   @Test
+  void blocked_grants_do_not_claim_later_manual_assignments() {
+    var vip = role("20");
+    var guild = guildWithPlayer(vip);
+    var user = guild.getMemberById(USER_ID);
+    var tracked = new HashMap<String, Managed>();
+    var configured = Set.of("20");
+    var entitled = new DiscordSnapshot("10", 1, configured, Map.of(USER_ID, new Assignment(configured, "")));
+    assertThat(DiscordAssignments.prepare(guild, tracked, entitled)).isEmpty();
+    verify(guild, never()).addRoleToMember(user, vip);
+    when(user.getRoles()).thenReturn(List.of(vip));
+    when(guild.getSelfMember().canInteract(vip)).thenReturn(true);
+    var expired = new DiscordSnapshot("10", 2, Set.of(), Map.of());
+    assertThat(DiscordAssignments.prepare(guild, tracked, expired)).isEmpty();
+    assertThat(tracked).isEmpty();
+  }
+
+  @Test
+  void unlink_after_restart_revokes_the_grant_and_clears_the_nickname(@TempDir Path directory) throws Exception {
+    var vip = role("20");
+    var guild = guildWithPlayer(vip);
+    var bot = guild.getSelfMember();
+    var user = guild.getMemberById(USER_ID);
+    when(bot.canInteract(vip)).thenReturn(true);
+    when(bot.canInteract(user)).thenReturn(true);
+    when(bot.hasPermission(Permission.NICKNAME_MANAGE)).thenReturn(true);
+    var request = completed();
+    when(guild.addRoleToMember(user, vip)).thenReturn(request);
+    when(guild.modifyNickname(user, "Player")).thenReturn(request);
+    var file = directory.resolve("state.json");
+    var state = DiscordState.load(file);
+    var linked = DiscordSnapshot.parse(json(VALID), LINKS);
+    state.accept(linked);
+    var grant = DiscordAssignments.prepare(guild, state.members("10"), linked).get(0);
+    assertThat(grant.apply(() -> true)).isTrue();
+    grant.commit(state.members("10"));
+    verify(guild).addRoleToMember(user, vip);
+    verify(guild).modifyNickname(user, "Player");
+    state.save(file);
+    when(user.getRoles()).thenReturn(List.of(vip));
+    when(user.getNickname()).thenReturn("Player");
+    when(guild.removeRoleFromMember(user, vip)).thenReturn(request);
+    when(guild.modifyNickname(user, null)).thenReturn(request);
+    var restored = DiscordState.load(file);
+    var unlinked = new DiscordSnapshot("10", 6, Set.of("20"), Map.of());
+    restored.accept(unlinked);
+    var revoke = DiscordAssignments.prepare(guild, restored.members("10"), unlinked).get(0);
+    assertThat(revoke.apply(() -> true)).isTrue();
+    revoke.commit(restored.members("10"));
+    verify(guild).removeRoleFromMember(user, vip);
+    verify(guild).modifyNickname(user, null);
+    assertThat(restored.members("10")).isEmpty();
+  }
+
+  @Test
   void changes_only_selected_roles_and_restores_the_original_nickname_in_the_previous_guild() {
     var guild = mock(Guild.class);
     var bot = mock(Member.class);
@@ -184,6 +238,22 @@ class DiscordGuildSyncTest {
     assertThat(result.getDescription()).isEqualTo("VIP+\n100 ч");
     assertThat(result.getUrl()).isEqualTo("https://islandia.su/u/Player");
     assertThat(result.getThumbnail().getUrl()).isEqualTo("https://islandia.su/avatar.png");
+  }
+
+  private static Guild guildWithPlayer(Role vip) {
+    var guild = mock(Guild.class);
+    var bot = mock(Member.class);
+    var user = mock(Member.class);
+    when(guild.getId()).thenReturn("10");
+    when(guild.getSelfMember()).thenReturn(bot);
+    when(guild.getMemberById(USER_ID)).thenReturn(user);
+    when(guild.getRoleById("20")).thenReturn(vip);
+    when(bot.getGuild()).thenReturn(guild);
+    when(bot.hasPermission(Permission.MANAGE_ROLES)).thenReturn(true);
+    when(user.getId()).thenReturn(USER_ID);
+    when(user.getUser()).thenReturn(mock(User.class));
+    when(user.getGuild()).thenReturn(guild);
+    return guild;
   }
 
   private static Role role(String id) {

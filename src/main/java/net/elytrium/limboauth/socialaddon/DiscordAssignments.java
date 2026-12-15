@@ -18,6 +18,7 @@
 package net.elytrium.limboauth.socialaddon;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -26,6 +27,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import net.dv8tion.jda.api.Permission;
 import net.dv8tion.jda.api.entities.Guild;
@@ -75,6 +77,12 @@ final class DiscordAssignments {
     if (active) {
       ids.addAll(snapshot.members().keySet());
     }
+    // A blocked grant must not enter the recovery file. It could later be granted manually.
+    Map<String, Boolean> permissions = new HashMap<>();
+    Predicate<String> grantable = roleId -> permissions.computeIfAbsent(roleId, key -> {
+      var role = guild.getRoleById(key);
+      return role != null && assignable(guild.getSelfMember(), role);
+    });
     List<Change> changes = new ArrayList<>();
     for (String id : ids) {
       var member = guild.getMemberById(id);
@@ -88,7 +96,7 @@ final class DiscordAssignments {
         continue;
       }
       Assignment desired = active ? snapshot.members().getOrDefault(id, UNLINKED) : UNLINKED;
-      var change = change(member, tracked.getOrDefault(id, Managed.EMPTY), desired);
+      var change = change(member, tracked.getOrDefault(id, Managed.EMPTY), desired, grantable);
       if (change.needed()) {
         tracked.put(id, change.pending());
         changes.add(change);
@@ -99,7 +107,7 @@ final class DiscordAssignments {
     return changes;
   }
 
-  private static Change change(Member member, Managed stored, Assignment desired) {
+  private static Change change(Member member, Managed stored, Assignment desired, Predicate<String> grantable) {
     var held = member.getRoles().stream().map(Role::getId).collect(Collectors.toSet());
     var owned = new HashSet<>(stored.roles());
     // A manually granted role is never ours, even if a rule would currently grant the same role.
@@ -108,6 +116,7 @@ final class DiscordAssignments {
     remove.removeAll(desired.roleIds());
     var add = new HashSet<>(desired.roleIds());
     add.removeAll(held);
+    add.removeIf(grantable.negate());
     owned.addAll(add);
     var retained = new HashSet<>(owned);
     retained.retainAll(desired.roleIds());

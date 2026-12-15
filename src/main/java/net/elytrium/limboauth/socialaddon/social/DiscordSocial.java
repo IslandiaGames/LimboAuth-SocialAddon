@@ -33,8 +33,8 @@ import net.dv8tion.jda.api.entities.Activity;
 import net.dv8tion.jda.api.entities.Member;
 import net.dv8tion.jda.api.entities.Role;
 import net.dv8tion.jda.api.entities.User;
-import net.dv8tion.jda.api.events.ReadyEvent;
 import net.dv8tion.jda.api.events.ShutdownEvent;
+import net.dv8tion.jda.api.events.StatusChangeEvent;
 import net.dv8tion.jda.api.events.interaction.component.ButtonInteractionEvent;
 import net.dv8tion.jda.api.events.message.MessageReceivedEvent;
 import net.dv8tion.jda.api.hooks.ListenerAdapter;
@@ -82,6 +82,26 @@ public class DiscordSocial extends AbstractSocial {
     }
   }
 
+  static ListenerAdapter connectionListener(CountDownLatch ready, Runnable denied) {
+    return new ListenerAdapter() {
+      @Override
+      public void onStatusChange(@NotNull StatusChangeEvent event) {
+        // JDA dispatches ReadyEvent before switching its connection status to CONNECTED.
+        if (event.getNewStatus() == JDA.Status.CONNECTED) {
+          ready.countDown();
+        }
+      }
+
+      @Override
+      public void onShutdown(@NotNull ShutdownEvent event) {
+        if (event.getCloseCode() == CloseCode.DISALLOWED_INTENTS) {
+          denied.run();
+        }
+        ready.countDown();
+      }
+    };
+  }
+
   public void start() throws SocialInitializationException {
     try {
       JDABuilder jdaBuilder;
@@ -92,20 +112,7 @@ public class DiscordSocial extends AbstractSocial {
       }
 
       CountDownLatch ready = new CountDownLatch(1);
-      ListenerAdapter connection = new ListenerAdapter() {
-        @Override
-        public void onReady(@NotNull ReadyEvent event) {
-          ready.countDown();
-        }
-
-        @Override
-        public void onShutdown(@NotNull ShutdownEvent event) {
-          if (event.getCloseCode() == CloseCode.DISALLOWED_INTENTS) {
-            DiscordSocial.this.disableMemberCache();
-          }
-          ready.countDown();
-        }
-      };
+      ListenerAdapter connection = connectionListener(ready, this::disableMemberCache);
       this.jda = jdaBuilder.addEventListeners(connection)
           .disableCache(CacheFlag.ACTIVITY, CacheFlag.VOICE_STATE, CacheFlag.EMOTE, CacheFlag.CLIENT_STATUS, CacheFlag.ONLINE_STATUS)
           .setActivity(this.activityEnabled ? Activity.of(this.activityType, this.activityName, this.activityUrl) : null)
@@ -113,8 +120,7 @@ public class DiscordSocial extends AbstractSocial {
               .readTimeout(15, TimeUnit.SECONDS).callTimeout(20, TimeUnit.SECONDS))
           .build();
       if (!ready.await(45, TimeUnit.SECONDS)) {
-        this.disableMemberCache();
-        throw new TimeoutException("Discord member cache initialization timed out");
+        throw new TimeoutException("Discord initialization timed out");
       }
       if (this.jda.getStatus() != JDA.Status.CONNECTED) {
         throw new TimeoutException("Discord initialization did not complete");
