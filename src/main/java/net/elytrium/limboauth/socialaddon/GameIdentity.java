@@ -60,6 +60,8 @@ import net.elytrium.limboauth.handler.AuthSessionHandler;
 import net.elytrium.limboauth.model.RegisteredPlayer;
 import net.elytrium.limboauth.socialaddon.model.SocialPlayer;
 import net.elytrium.limboauth.thirdparty.com.j256.ormlite.dao.Dao;
+import net.elytrium.limboauth.thirdparty.com.j256.ormlite.field.SqlType;
+import net.elytrium.limboauth.thirdparty.com.j256.ormlite.stmt.SelectArg;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.event.ClickEvent;
 import org.slf4j.Logger;
@@ -68,6 +70,9 @@ import org.slf4j.LoggerFactory;
 public final class GameIdentity implements AutoCloseable {
 
   private static final Gson JSON = new Gson();
+  private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(12);
+  // A full guild refresh can require several batches of privilege and leaderboard reads.
+  private static final Duration DISCORD_SYNC_TIMEOUT = Duration.ofMinutes(1);
   private static final Logger LOGGER = LoggerFactory.getLogger(GameIdentity.class);
   private static final SecureRandom RANDOM = new SecureRandom();
   private final Addon addon;
@@ -82,6 +87,7 @@ public final class GameIdentity implements AutoCloseable {
   private final GameAdmission admission;
   private final Map<String, Binding> bindings = new ConcurrentHashMap<>();
   private final StaffGroupSync groups;
+  private final DiscordGuildSync discord;
   private final StaffGroupSyncLog groupLog = new StaffGroupSyncLog(LOGGER, Clock.systemUTC());
   private final HttpServer server;
 
@@ -103,10 +109,16 @@ public final class GameIdentity implements AutoCloseable {
     this.groups = groups;
     this.admission = new GameAdmission(this, auth, limbo, this.worker);
     this.server = HttpServer.create(address, 16);
+    var manager = addon.getSocialManager();
+    this.discord = manager != null && manager.discord().isEnabled()
+        ? new DiscordGuildSync(manager.discord()::connectedClient, socials, this::post, addon.discordStateFile()) : null;
     this.server.setExecutor(this.requests);
     this.server.createContext("/v1/", this::handle);
     this.server.start();
     this.worker.scheduleWithFixedDelay(this::syncGroups, 5, 30, TimeUnit.SECONDS);
+    if (this.discord != null) {
+      this.discord.start();
+    }
   }
 
   static boolean enabled() {
@@ -175,6 +187,16 @@ public final class GameIdentity implements AutoCloseable {
   }
 
   private Object execute(String path, JsonObject body) throws SQLException {
+    if ("/v1/discord/roles".equals(path)) {
+      if (this.discord == null) {
+        throw new IllegalStateException("Discord is disabled");
+      }
+      return this.discord.roles(DiscordSnapshot.id(body.get("guildId")));
+    }
+    if ("/v1/discord/refresh".equals(path)) {
+      this.refreshDiscord();
+      return true;
+    }
     if ("/v1/groups/sync".equals(path)) {
       var recipients = body.getAsJsonArray("recipients");
       if (recipients == null || recipients.size() == 0 || recipients.size() > 100) {
@@ -264,6 +286,7 @@ public final class GameIdentity implements AutoCloseable {
         if (body.get("clearSocial").getAsBoolean() && social != null) {
           this.addon.getSocialManager().unregisterHook(social);
           this.socials.delete(social);
+          this.refreshDiscord();
         }
       }
       case "/v1/revoke" -> this.revoke(nick);
@@ -281,11 +304,17 @@ public final class GameIdentity implements AutoCloseable {
           JsonObject channel = new JsonObject();
           channel.addProperty("bound", social != null && field.getIdFor(social) != null);
           channel.addProperty("contact", this.addon.getSocialManager().getPublicContact(field.name()).orElse(""));
+          if (field == SocialPlayer.DatabaseField.DISCORD_ID && social != null && social.getDiscordID() != null) {
+            channel.addProperty("discordId", social.getDiscordID().toString());
+          }
           channels.add(field.name(), channel);
         }
         return channels;
       }
-      case "/v1/channel" -> this.channel(nick, body, social);
+      case "/v1/channel" -> {
+        this.channel(nick, body, social);
+        this.refreshDiscord();
+      }
       default -> throw new IllegalArgumentException();
     }
     return true;
@@ -317,7 +346,7 @@ public final class GameIdentity implements AutoCloseable {
         throw new IllegalArgumentException();
       }
       var update = this.socials.updateBuilder();
-      update.updateColumnValue(field.name(), null);
+      update.updateColumnValue(field.name(), new SelectArg(SqlType.LONG, null));
       update.where().eq(SocialPlayer.LOWERCASE_NICKNAME_FIELD, nick).and().eq(field.name(), field.getIdFor(social));
       if (update.update() != 1) {
         throw new IllegalArgumentException();
@@ -398,7 +427,8 @@ public final class GameIdentity implements AutoCloseable {
 
   JsonObject post(String action, Object payload) {
     HttpRequest request = HttpRequest.newBuilder(this.service.resolve("/internal/identity/" + action))
-        .timeout(Duration.ofSeconds(12)).header("Authorization", "Bearer " + this.key).header("Content-Type", "application/json")
+        .timeout("discord/sync".equals(action) ? DISCORD_SYNC_TIMEOUT : REQUEST_TIMEOUT)
+        .header("Authorization", "Bearer " + this.key).header("Content-Type", "application/json")
         .POST(HttpRequest.BodyPublishers.ofString(JSON.toJson(payload))).build();
     try {
       var result = this.client.send(request, HttpResponse.BodyHandlers.ofString());
@@ -407,7 +437,7 @@ public final class GameIdentity implements AutoCloseable {
         expired.addProperty("state", "expired");
         return expired;
       }
-      if (result.statusCode() / 100 != 2 || "groups".equals(action) && result.statusCode() != 200) {
+      if (result.statusCode() / 100 != 2 || ("groups".equals(action) || action.startsWith("discord/")) && result.statusCode() != 200) {
         throw new IdentityRequestException(action, "http_" + result.statusCode());
       }
       if (result.body().isBlank() && !"groups".equals(action)) {
@@ -429,6 +459,12 @@ public final class GameIdentity implements AutoCloseable {
       throw new IdentityRequestException(action, "interrupted", interrupted);
     } catch (IOException failure) {
       throw new IdentityRequestException(action, "io_" + failure.getClass().getSimpleName(), failure);
+    }
+  }
+
+  private void refreshDiscord() {
+    if (this.discord != null) {
+      this.discord.refresh();
     }
   }
 
@@ -455,6 +491,9 @@ public final class GameIdentity implements AutoCloseable {
 
   @Override
   public void close() {
+    if (this.discord != null) {
+      this.discord.close();
+    }
     this.admission.close();
     this.server.stop(0);
     this.worker.shutdown();

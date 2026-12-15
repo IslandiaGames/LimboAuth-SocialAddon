@@ -722,6 +722,11 @@ public class Addon {
     this.codeMap.remove(nickname);
   }
 
+  Path discordStateFile() {
+    String path = System.getenv("ISLANDIA_DISCORD_STATE_FILE");
+    return path == null || path.isBlank() ? this.dataDirectory.resolve("discord-state.json") : Path.of(path);
+  }
+
   public SocialManager getSocialManager() {
     return this.socialManager;
   }

@@ -41,18 +41,20 @@ import net.dv8tion.jda.api.hooks.ListenerAdapter;
 import net.dv8tion.jda.api.interactions.components.ActionRow;
 import net.dv8tion.jda.api.interactions.components.buttons.Button;
 import net.dv8tion.jda.api.interactions.components.buttons.ButtonStyle;
+import net.dv8tion.jda.api.requests.CloseCode;
 import net.dv8tion.jda.api.requests.GatewayIntent;
 import net.dv8tion.jda.api.utils.cache.CacheFlag;
 import net.elytrium.limboauth.socialaddon.Settings;
 import net.elytrium.limboauth.socialaddon.model.SocialPlayer;
 import okhttp3.OkHttpClient;
 import org.jetbrains.annotations.NotNull;
+import org.slf4j.LoggerFactory;
 
 public class DiscordSocial extends AbstractSocial {
 
   private final boolean enabled = Settings.IMP.MAIN.DISCORD.ENABLED;
   private final String token = Settings.IMP.MAIN.DISCORD.TOKEN;
-  private final boolean memberCache = Settings.IMP.MAIN.DISCORD.GUILD_MEMBER_CACHE_ENABLED;
+  private volatile boolean memberCache = Settings.IMP.MAIN.DISCORD.GUILD_MEMBER_CACHE_ENABLED;
   private final boolean activityEnabled = Settings.IMP.MAIN.DISCORD.ACTIVITY_ENABLED;
   private final Activity.ActivityType activityType = Settings.IMP.MAIN.DISCORD.ACTIVITY_TYPE;
   private final String activityName = Settings.IMP.MAIN.DISCORD.ACTIVITY_NAME;
@@ -66,6 +68,18 @@ public class DiscordSocial extends AbstractSocial {
 
   public DiscordSocial(SocialMessageListener onMessageReceived, SocialButtonListener onButtonClicked) {
     super(onMessageReceived, onButtonClicked);
+  }
+
+  public JDA connectedClient() {
+    JDA client = this.jda;
+    return client != null && client.getStatus() == JDA.Status.CONNECTED ? client : null;
+  }
+
+  private void disableMemberCache() {
+    if (this.memberCache) {
+      this.memberCache = false;
+      LoggerFactory.getLogger(DiscordSocial.class).warn("Discord member intent unavailable, retrying without member cache to preserve account messaging");
+    }
   }
 
   public void start() throws SocialInitializationException {
@@ -86,6 +100,9 @@ public class DiscordSocial extends AbstractSocial {
 
         @Override
         public void onShutdown(@NotNull ShutdownEvent event) {
+          if (event.getCloseCode() == CloseCode.DISALLOWED_INTENTS) {
+            DiscordSocial.this.disableMemberCache();
+          }
           ready.countDown();
         }
       };
@@ -95,7 +112,11 @@ public class DiscordSocial extends AbstractSocial {
           .setHttpClientBuilder(new OkHttpClient.Builder().connectTimeout(5, TimeUnit.SECONDS)
               .readTimeout(15, TimeUnit.SECONDS).callTimeout(20, TimeUnit.SECONDS))
           .build();
-      if (!ready.await(45, TimeUnit.SECONDS) || this.jda.getStatus() != JDA.Status.CONNECTED) {
+      if (!ready.await(45, TimeUnit.SECONDS)) {
+        this.disableMemberCache();
+        throw new TimeoutException("Discord member cache initialization timed out");
+      }
+      if (this.jda.getStatus() != JDA.Status.CONNECTED) {
         throw new TimeoutException("Discord initialization did not complete");
       }
       this.setPublicContact("https://discord.com/users/" + this.jda.getSelfUser().getId());

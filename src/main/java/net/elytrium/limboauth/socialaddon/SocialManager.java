@@ -38,6 +38,7 @@ import org.slf4j.Logger;
 public class SocialManager {
 
   private final List<SocialRuntime> providers;
+  private final DiscordSocial discord = new DiscordSocial(this::onMessageReceived, this::onButtonClicked);
   private final List<SocialMessageListenerAdapter> messageEvents = new CopyOnWriteArrayList<>();
   private final Map<String, SocialButtonListenerAdapter> buttonEvents = new ConcurrentHashMap<>();
   private final Map<String, String> buttonIdMap = new ConcurrentHashMap<>();
@@ -48,10 +49,14 @@ public class SocialManager {
   public SocialManager(Logger logger, Path statusPath) {
     this.logger = logger;
     this.providers = List.of(
-        new SocialRuntime("discord", new DiscordSocial(this::onMessageReceived, this::onButtonClicked), logger),
+        new SocialRuntime("discord", this.discord, logger),
         new SocialRuntime("telegram", new TelegramSocial(this::onMessageReceived, this::onButtonClicked), logger),
         new SocialRuntime("vk", new VKSocial(this::onMessageReceived, this::onButtonClicked), logger));
     this.status = new SocialStatusWriter(statusPath, this.providers, logger, Clock.systemUTC());
+  }
+
+  DiscordSocial discord() {
+    return this.discord;
   }
 
   void onMessageReceived(String dbField, Long id, String message) {

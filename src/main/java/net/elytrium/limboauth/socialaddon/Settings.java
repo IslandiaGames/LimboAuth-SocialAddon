@@ -164,7 +164,7 @@ public class Settings extends YamlConfig {
           "It's better to keep this option enabled if you have set required-roles config option",
           "Requires SERVER MEMBERS INTENT to be enabled in the bot settings on the Discord Developer Portal"
       })
-      public boolean GUILD_MEMBER_CACHE_ENABLED = false;
+      public boolean GUILD_MEMBER_CACHE_ENABLED = true;
       public String NO_ROLES_MESSAGE = "You don't have permission to use commands";
     }
 
