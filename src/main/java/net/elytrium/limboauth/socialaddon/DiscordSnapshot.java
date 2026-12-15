@@ -24,7 +24,7 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 
-record DiscordSnapshot(String guildId, long version, Set<String> roleIds, Map<String, Assignment> members) {
+record DiscordSnapshot(String guildId, long version, Set<String> roleIds, Set<String> privilegeRoleIds, Map<String, Assignment> members) {
 
   record Link(String discordId, String nickname) { }
 
@@ -39,6 +39,11 @@ record DiscordSnapshot(String guildId, long version, Set<String> roleIds, Map<St
     }
     long version = Long.parseLong(number.getAsString());
     var roles = roles(body.get("roleIds"));
+    // Older Staff versions do not identify the rule type and cannot authorize privileged grants.
+    Set<String> privileges = body.has("privilegeRoleIds") ? roles(body.get("privilegeRoleIds")) : Set.of();
+    if (!roles.containsAll(privileges)) {
+      throw new IllegalArgumentException("Unknown Discord privilege role");
+    }
     var members = body.get("members");
     if (roles.contains(guildId) || members == null || !members.isJsonArray() || members.getAsJsonArray().size() != links.size()) {
       throw new IllegalArgumentException("Incomplete Discord snapshot");
@@ -55,7 +60,7 @@ record DiscordSnapshot(String guildId, long version, Set<String> roleIds, Map<St
         throw new IllegalArgumentException("Invalid Discord assignment");
       }
     }
-    return new DiscordSnapshot(guildId, version, roles, Map.copyOf(assignments));
+    return new DiscordSnapshot(guildId, version, roles, privileges, Map.copyOf(assignments));
   }
 
   private static Set<String> roles(JsonElement array) {

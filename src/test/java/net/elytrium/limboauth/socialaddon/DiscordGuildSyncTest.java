@@ -59,6 +59,7 @@ class DiscordGuildSyncTest {
   void incomplete_responses_and_confused_accounts_cannot_revoke_roles() {
     var snapshot = DiscordSnapshot.parse(json(VALID), LINKS);
     assertThat(snapshot.members().get(USER_ID).roleIds()).containsExactly("20");
+    assertThat(snapshot.privilegeRoleIds()).isEmpty();
     for (String invalid : List.of("{}", VALID.replace("\"20\",\"30\"", "\"30\""), VALID.replace(USER_ID, "8"),
         VALID.replace("Player", "Other"), VALID.replace("\"10\"", "\"20\""), VALID.replace("5,\"roleIds", "-1,\"roleIds"))) {
       assertThatThrownBy(() -> DiscordSnapshot.parse(json(invalid), LINKS)).isInstanceOf(IllegalArgumentException.class);
@@ -83,7 +84,8 @@ class DiscordGuildSyncTest {
     assertThat(manual.change()).isNull();
     assertThat(Rename.plan(manual.after(), "Manual", "Renamed").change()).isNull();
     assertThat(Rename.plan(manual.after(), "Manual", "").after()).isNull();
-    assertThatThrownBy(() -> restored.accept(new DiscordSnapshot("10", 4, Set.of(), Map.of()))).isInstanceOf(IllegalStateException.class);
+    var stale = new DiscordSnapshot("10", 4, Set.of(), Set.of(), Map.of());
+    assertThatThrownBy(() -> restored.accept(stale)).isInstanceOf(IllegalStateException.class);
   }
 
   @Test
@@ -95,24 +97,101 @@ class DiscordGuildSyncTest {
   }
 
   @Test
-  void never_assigns_administrative_managed_or_unreachable_roles() {
-    var bot = mock(Member.class);
-    var role = mock(Role.class);
-    when(bot.getGuild()).thenReturn(mock(Guild.class));
-    when(bot.hasPermission(Permission.MANAGE_ROLES)).thenReturn(true);
-    assertThat(DiscordAssignments.assignable(bot, role)).isFalse();
+  void validates_privilege_role_ids_before_sync() {
+    var body = json(VALID);
+    body.add("privilegeRoleIds", JsonParser.parseString("[\"20\"]"));
+    assertThat(DiscordSnapshot.parse(body, LINKS).privilegeRoleIds()).containsExactly("20");
+    for (String invalid : List.of("[\"40\"]", "[\"20\",\"20\"]", "[20]", "null")) {
+      body.add("privilegeRoleIds", JsonParser.parseString(invalid));
+      assertThatThrownBy(() -> DiscordSnapshot.parse(body, LINKS)).isInstanceOf(IllegalArgumentException.class);
+    }
+  }
+
+  @Test
+  void privilege_rules_never_bypass_hierarchy_bot_permissions_or_managed_roles() {
+    var role = role("20");
+    var guild = guildWithPlayer(role);
+    var bot = guild.getSelfMember();
+    when(guild.getRoles()).thenReturn(List.of(role));
+    assertThat(DiscordAssignments.assignable(bot, role, true)).isFalse();
+    assertThat(DiscordAssignments.roles(guild).get(0).privilegeOnly()).isFalse();
     when(bot.canInteract(role)).thenReturn(true);
-    assertThat(DiscordAssignments.assignable(bot, role)).isTrue();
     when(role.getPermissionsRaw()).thenReturn(1L << 43);
-    assertThat(DiscordAssignments.assignable(bot, role)).isTrue();
+    assertThat(DiscordAssignments.assignable(bot, role, false)).isTrue();
+    assertThat(DiscordAssignments.roles(guild).get(0).assignable()).isTrue();
     when(role.isManaged()).thenReturn(true);
-    assertThat(DiscordAssignments.assignable(bot, role)).isFalse();
+    assertThat(DiscordAssignments.assignable(bot, role, true)).isFalse();
     when(role.isManaged()).thenReturn(false);
+    when(role.isPublicRole()).thenReturn(true);
+    assertThat(DiscordAssignments.assignable(bot, role, true)).isFalse();
+    when(role.isPublicRole()).thenReturn(false);
+    when(bot.hasPermission(Permission.MANAGE_ROLES)).thenReturn(false);
+    assertThat(DiscordAssignments.assignable(bot, role, true)).isFalse();
+  }
+
+  @Test
+  void staff_permissions_require_a_privilege_rule() {
+    var role = role("20");
+    var guild = guildWithPlayer(role);
+    var bot = guild.getSelfMember();
+    when(bot.canInteract(role)).thenReturn(true);
+    when(guild.getRoles()).thenReturn(List.of(role));
     for (var permission : List.of(Permission.ADMINISTRATOR, Permission.MANAGE_ROLES, Permission.MANAGE_SERVER, Permission.MODERATE_MEMBERS,
         Permission.KICK_MEMBERS, Permission.BAN_MEMBERS, Permission.MESSAGE_MANAGE, Permission.NICKNAME_MANAGE)) {
       when(role.getPermissionsRaw()).thenReturn(permission.getRawValue());
-      assertThat(DiscordAssignments.assignable(bot, role)).isFalse();
+      assertThat(DiscordAssignments.assignable(bot, role, false)).isFalse();
+      assertThat(DiscordAssignments.assignable(bot, role, true)).isTrue();
+      var option = DiscordAssignments.roles(guild).get(0);
+      assertThat(option.assignable()).isFalse();
+      assertThat(option.privilegeOnly()).isTrue();
     }
+  }
+
+  @Test
+  void grants_staff_roles_only_by_privilege_and_revokes_bot_grants_when_the_rule_changes() {
+    var admin = role("20");
+    var guild = guildWithPlayer(admin);
+    var user = guild.getMemberById(USER_ID);
+    when(guild.getSelfMember().canInteract(admin)).thenReturn(true);
+    when(admin.getPermissionsRaw()).thenReturn(Permission.ADMINISTRATOR.getRawValue());
+    var body = json(VALID);
+    body.getAsJsonArray("members").get(0).getAsJsonObject().addProperty("nickname", "");
+    var tracked = new HashMap<String, Managed>();
+    assertThat(DiscordAssignments.prepare(guild, tracked, DiscordSnapshot.parse(body, LINKS))).isEmpty();
+    assertThat(tracked).isEmpty();
+    body.add("privilegeRoleIds", JsonParser.parseString("[\"20\"]"));
+    var snapshot = DiscordSnapshot.parse(body, LINKS);
+    var request = completed();
+    when(guild.addRoleToMember(user, admin)).thenReturn(request);
+    var grant = DiscordAssignments.prepare(guild, tracked, snapshot).get(0);
+    assertThat(grant.apply(() -> true)).isTrue();
+    grant.commit(tracked);
+    verify(guild).addRoleToMember(user, admin);
+    when(user.getRoles()).thenReturn(List.of(admin));
+    assertThat(DiscordAssignments.prepare(guild, tracked, snapshot)).isEmpty();
+    body.add("privilegeRoleIds", JsonParser.parseString("[]"));
+    var hours = DiscordSnapshot.parse(body, LINKS);
+    when(guild.removeRoleFromMember(user, admin)).thenReturn(request);
+    var revoke = DiscordAssignments.prepare(guild, tracked, hours).get(0);
+    assertThat(revoke.apply(() -> true)).isTrue();
+    revoke.commit(tracked);
+    verify(guild).removeRoleFromMember(user, admin);
+    assertThat(tracked).isEmpty();
+    assertThat(DiscordAssignments.prepare(guild, tracked, hours)).isEmpty();
+    assertThat(tracked).isEmpty();
+  }
+
+  @Test
+  void rechecks_role_permissions_before_a_non_privilege_grant() {
+    var role = role("20");
+    var guild = guildWithPlayer(role);
+    when(guild.getSelfMember().canInteract(role)).thenReturn(true);
+    var snapshot = new DiscordSnapshot("10", 1, Set.of("20"), Set.of(), Map.of(USER_ID, new Assignment(Set.of("20"), "")));
+    var change = DiscordAssignments.prepare(guild, new HashMap<>(), snapshot).get(0);
+    when(role.getPermissionsRaw()).thenReturn(Permission.ADMINISTRATOR.getRawValue());
+    assertThat(change.apply(() -> true)).isFalse();
+    var user = guild.getMemberById(USER_ID);
+    verify(guild, never()).addRoleToMember(user, role);
   }
 
   @Test
@@ -127,8 +206,8 @@ class DiscordGuildSyncTest {
     when(user.getRoles()).thenReturn(List.of(manual));
     var tracked = new HashMap<String, Managed>();
     var configured = Set.of("20");
-    var entitled = new DiscordSnapshot("10", 1, configured, Map.of(USER_ID, new Assignment(configured, "")));
-    var expired = new DiscordSnapshot("10", 2, configured, Map.of(USER_ID, new Assignment(Set.of(), "")));
+    var entitled = new DiscordSnapshot("10", 1, configured, Set.of(), Map.of(USER_ID, new Assignment(configured, "")));
+    var expired = new DiscordSnapshot("10", 2, configured, Set.of(), Map.of(USER_ID, new Assignment(Set.of(), "")));
     assertThat(DiscordAssignments.prepare(guild, tracked, entitled)).isEmpty();
     assertThat(tracked).isEmpty();
     assertThat(DiscordAssignments.prepare(guild, tracked, expired)).isEmpty();
@@ -143,12 +222,12 @@ class DiscordGuildSyncTest {
     var user = guild.getMemberById(USER_ID);
     var tracked = new HashMap<String, Managed>();
     var configured = Set.of("20");
-    var entitled = new DiscordSnapshot("10", 1, configured, Map.of(USER_ID, new Assignment(configured, "")));
+    var entitled = new DiscordSnapshot("10", 1, configured, Set.of(), Map.of(USER_ID, new Assignment(configured, "")));
     assertThat(DiscordAssignments.prepare(guild, tracked, entitled)).isEmpty();
     verify(guild, never()).addRoleToMember(user, vip);
     when(user.getRoles()).thenReturn(List.of(vip));
     when(guild.getSelfMember().canInteract(vip)).thenReturn(true);
-    var expired = new DiscordSnapshot("10", 2, Set.of(), Map.of());
+    var expired = new DiscordSnapshot("10", 2, Set.of(), Set.of(), Map.of());
     assertThat(DiscordAssignments.prepare(guild, tracked, expired)).isEmpty();
     assertThat(tracked).isEmpty();
   }
@@ -180,7 +259,7 @@ class DiscordGuildSyncTest {
     when(guild.removeRoleFromMember(user, vip)).thenReturn(request);
     when(guild.modifyNickname(user, null)).thenReturn(request);
     var restored = DiscordState.load(file);
-    var unlinked = new DiscordSnapshot("10", 6, Set.of("20"), Map.of());
+    var unlinked = new DiscordSnapshot("10", 6, Set.of("20"), Set.of(), Map.of());
     restored.accept(unlinked);
     var revoke = DiscordAssignments.prepare(guild, restored.members("10"), unlinked).get(0);
     assertThat(revoke.apply(() -> true)).isTrue();
@@ -216,7 +295,7 @@ class DiscordGuildSyncTest {
     when(guild.modifyNickname(user, "Before")).thenReturn(request);
     var stored = new HashMap<String, Managed>();
     stored.put(USER_ID, new Managed(Set.of("20"), Rename.plan(null, "Before", "Player").after()));
-    var snapshot = new DiscordSnapshot("11", 6, Set.of("30"), Map.of(USER_ID, new Assignment(Set.of("30"), "Player")));
+    var snapshot = new DiscordSnapshot("11", 6, Set.of("30"), Set.of(), Map.of(USER_ID, new Assignment(Set.of("30"), "Player")));
     var change = DiscordAssignments.prepare(guild, stored, snapshot).get(0);
     assertThat(change.apply(() -> false)).isFalse();
     verify(guild, never()).removeRoleFromMember(user, vip);

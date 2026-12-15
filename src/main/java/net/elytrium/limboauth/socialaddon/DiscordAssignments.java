@@ -50,25 +50,37 @@ final class DiscordAssignments {
   private DiscordAssignments() {
   }
 
-  record Option(String id, String name, boolean assignable) { }
+  // Legacy Staff reads only assignable, so it must see restricted roles as unavailable.
+  record Option(String id, String name, boolean assignable, boolean privilegeOnly) { }
 
   static List<Option> roles(Guild guild) {
-    return guild.getRoles().stream()
-        .map(role -> new Option(role.getId(), role.getName(), assignable(guild.getSelfMember(), role))).toList();
+    var bot = guild.getSelfMember();
+    return guild.getRoles().stream().map(role -> {
+      boolean reachable = manageable(bot, role);
+      boolean restricted = reachable && privileged(bot, role);
+      return new Option(role.getId(), role.getName(), reachable && !restricted, restricted);
+    }).toList();
   }
 
-  static boolean assignable(Member bot, Role role) {
-    if (role.isPublicRole() || role.isManaged() || (role.getPermissionsRaw() & STAFF) != 0
-        || !bot.hasPermission(Permission.MANAGE_ROLES) || !bot.canInteract(role)) {
-      return false;
+  private static boolean manageable(Member bot, Role role) {
+    return !role.isPublicRole() && !role.isManaged() && bot.hasPermission(Permission.MANAGE_ROLES) && bot.canInteract(role);
+  }
+
+  private static boolean privileged(Member bot, Role role) {
+    if ((role.getPermissionsRaw() & STAFF) != 0) {
+      return true;
     }
     for (var channel : bot.getGuild().getChannels(true)) {
       var override = channel.getPermissionContainer().getPermissionOverride(role);
       if (override != null && (override.getAllowedRaw() & STAFF) != 0) {
-        return false;
+        return true;
       }
     }
-    return true;
+    return false;
+  }
+
+  static boolean assignable(Member bot, Role role, boolean privilege) {
+    return manageable(bot, role) && (privilege || !privileged(bot, role));
   }
 
   static List<Change> prepare(Guild guild, Map<String, Managed> tracked, DiscordSnapshot snapshot) {
@@ -81,7 +93,7 @@ final class DiscordAssignments {
     Map<String, Boolean> permissions = new HashMap<>();
     Predicate<String> grantable = roleId -> permissions.computeIfAbsent(roleId, key -> {
       var role = guild.getRoleById(key);
-      return role != null && assignable(guild.getSelfMember(), role);
+      return role != null && assignable(guild.getSelfMember(), role, snapshot.privilegeRoleIds().contains(key));
     });
     List<Change> changes = new ArrayList<>();
     for (String id : ids) {
@@ -96,7 +108,7 @@ final class DiscordAssignments {
         continue;
       }
       Assignment desired = active ? snapshot.members().getOrDefault(id, UNLINKED) : UNLINKED;
-      var change = change(member, tracked.getOrDefault(id, Managed.EMPTY), desired, grantable);
+      var change = change(member, tracked.getOrDefault(id, Managed.EMPTY), desired, grantable, snapshot.privilegeRoleIds());
       if (change.needed()) {
         tracked.put(id, change.pending());
         changes.add(change);
@@ -107,21 +119,24 @@ final class DiscordAssignments {
     return changes;
   }
 
-  private static Change change(Member member, Managed stored, Assignment desired, Predicate<String> grantable) {
+  private static Change change(Member member, Managed stored, Assignment desired, Predicate<String> grantable,
+                               Set<String> privilegeRoleIds) {
     var held = member.getRoles().stream().map(Role::getId).collect(Collectors.toSet());
     var owned = new HashSet<>(stored.roles());
     // A manually granted role is never ours, even if a rule would currently grant the same role.
     owned.retainAll(held);
+    // A role granted for hours or a leaderboard can acquire staff permissions after the grant.
+    var wanted = new HashSet<>(desired.roleIds());
+    wanted.removeIf(grantable.negate());
     var remove = new HashSet<>(owned);
-    remove.removeAll(desired.roleIds());
-    var add = new HashSet<>(desired.roleIds());
+    remove.removeAll(wanted);
+    var add = new HashSet<>(wanted);
     add.removeAll(held);
-    add.removeIf(grantable.negate());
     owned.addAll(add);
     var retained = new HashSet<>(owned);
-    retained.retainAll(desired.roleIds());
+    retained.retainAll(wanted);
     var rename = Rename.plan(stored.nickname(), nickname(member), desired.nickname());
-    return new Change(member, remove, add, rename, new Managed(Set.copyOf(owned), rename.before()),
+    return new Change(member, remove, add, privilegeRoleIds, rename, new Managed(Set.copyOf(owned), rename.before()),
         new Managed(Set.copyOf(retained), rename.after()));
   }
 
@@ -130,7 +145,8 @@ final class DiscordAssignments {
     return value == null ? "" : value;
   }
 
-  record Change(Member member, Set<String> remove, Set<String> add, Rename rename, Managed pending, Managed completed) {
+  record Change(Member member, Set<String> remove, Set<String> add, Set<String> privilegeRoleIds, Rename rename,
+                Managed pending, Managed completed) {
 
     boolean needed() {
       return !this.remove.isEmpty() || !this.add.isEmpty() || this.rename.change() != null;
@@ -142,12 +158,15 @@ final class DiscordAssignments {
       if (role == null) {
         return !grant;
       }
-      if (!valid.getAsBoolean() || !assignable(guild.getSelfMember(), role)) {
+      // Removing a tracked grant only requires reachability, even after a rule was deleted.
+      BooleanSupplier allowed = () -> valid.getAsBoolean() && (grant
+          ? assignable(guild.getSelfMember(), role, this.privilegeRoleIds.contains(id)) : manageable(guild.getSelfMember(), role));
+      if (!allowed.getAsBoolean()) {
         return false;
       }
       // Never replace a member's role list: another moderator or bot can edit it concurrently.
       var request = grant ? guild.addRoleToMember(this.member, role) : guild.removeRoleFromMember(this.member, role);
-      request.addCheck(() -> valid.getAsBoolean() && assignable(guild.getSelfMember(), role));
+      request.addCheck(allowed);
       await(request);
       return true;
     }
