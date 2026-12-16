@@ -1,7 +1,7 @@
 # Islandia SocialAddon
 
 Fork of Elytrium LimboAuth SocialAddon, based on commit
-`1bd5d1a332f4ffc42bc1c84299e4c00cbab7093d`. Version: `1.0.11-islandia.12`.
+`1bd5d1a332f4ffc42bc1c84299e4c00cbab7093d`. Version: `1.0.11-islandia.13`.
 
 ## Build and verification
 
@@ -18,7 +18,7 @@ explicit public HTTPS bot links, or leave them blank to discover the links from
 the authenticated bot identity. Telegram uses getMe.username, Discord uses the
 connected bot user ID, and VK uses the token community ID. Explicit valid links
 take priority; invalid explicit links are rejected. Disabled services stay hidden.
-Discovery reuses startup requests and never performs network I/O in a command.
+Bot contact discovery runs during startup, without network I/O in a command.
 Every authenticated player is invited once after the first real backend connection,
 including registration, password login and restored authentication sessions.
 The connection event only queues the invitation; an existing background task
@@ -29,14 +29,35 @@ The announcement text uses the same lime color as LimboAuth login success.
 White brackets remain distinct from the provider colors; stale database replies
 cannot announce into a later login.
 Server switches do not repeat the invitation; an empty retained SOCIAL row does
-not suppress it. Buttons open the configured bot and explain the linking command
-in their hover text. All client versions use the same legacy palette: Telegram
-is aqua (`&b`), Discord is blue (`&9`), and VK is dark aqua (`&3`).
-`/addtg`, `/addds` and `/addvk` without a code show
-the corresponding contact, while `/addsocial` shows all configured contacts.
-VK community links are normalized to vk.me message links. Discord profile links
-include a hover instruction to select Message; a bot user ID is not a DM channel ID.
-With shared identity enabled, the bot sends a single-use link. The player signs in to the matching game account and confirms the binding on the account page. Standalone deployments use the in-game challenge code.
+not suppress it. All clients use the same palette. Telegram is aqua (`&b`),
+Discord is blue (`&9`), and VK is dark aqua (`&3`). The commands `/addtg`,
+`/addds` and `/addvk` display the corresponding provider. Use `/addsocial` for all.
+
+With shared identity the proxy waits for an approved and consumed login. A fresh
+password and any required second factor permit in-game linking for five minutes.
+A cached login or a missing proof keeps the bot-command flow. Personal links
+expire with that window. Reissuing a provider link or disconnecting cancels
+the previous request. Keep the addresses private.
+
+- Telegram receives a `start` token when the user starts the bot. VK receives a
+  `ref` value when the user begins or continues the private conversation. Both
+  ask the account holder to confirm the game nickname before prompting the player.
+- Discord uses the Islandia account page and OAuth. Register
+  `https://islandia.su/api/identity/discord-callback` on the Discord application
+  (use the corresponding public origin for another deployment). At bot startup
+  the application ID and exact redirect URI are checked against the Discord API.
+  Only if Discord omits the optional URI list, a verified registration can be
+  declared with `main.discord.oauth-redirect-ready`. It defaults to false. When
+  the callback is missing, discovery fails, or required roles are configured,
+  the original Discord profile link and private command remain available.
+- The original player connection receives the external identity, a confirmation
+  button and a decline button. Only this connection can finish. Each step has a
+  distinct single-use credential. Sites and bots never receive the game button
+  token. A security-operation lease serializes conflicting website changes.
+  The proxy rejects account swaps and sends the account menu after binding.
+- For the website fallback, send `!account link <nickname>` in a private chat.
+  A signed-in player checks the account shown before confirming the invitation.
+  Standalone deployments retain the original in-game code challenge.
 
 Unknown or incomplete text commands receive help. Unlinked users get linking
 instructions, linked users get the account keyboard. Commands ignore surrounding
@@ -169,7 +190,7 @@ The existing mock tests do not establish an end-to-end login latency improvement
 
 Build the fork with the pinned wrapper using JDK 21:
 `bash gradlew test check shadowJar`. Copy
-`build/libs/LimboAuth-SocialAddon-1.0.11-islandia.12.jar` into the disposable Velocity
+`build/libs/LimboAuth-SocialAddon-1.0.11-islandia.13.jar` into the disposable Velocity
 template's `plugins` directory, together with the matching SocialAddon config.
 The selector checks the actual plugin ID/version before removing previous copies.
 Changing source/version files alone does not update the deployed plugin. A

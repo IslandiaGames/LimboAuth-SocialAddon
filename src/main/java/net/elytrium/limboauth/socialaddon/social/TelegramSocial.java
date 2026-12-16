@@ -18,6 +18,7 @@
 package net.elytrium.limboauth.socialaddon.social;
 
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -42,6 +43,7 @@ import org.telegram.telegrambots.meta.exceptions.TelegramApiException;
 
 public class TelegramSocial extends AbstractSocial {
 
+  private final BotLinkListener links;
   private final boolean enabled = Settings.IMP.MAIN.TELEGRAM.ENABLED;
   private final String token = Settings.IMP.MAIN.TELEGRAM.TOKEN;
   private final String origin = Settings.IMP.MAIN.TELEGRAM.API_URL;
@@ -53,7 +55,13 @@ public class TelegramSocial extends AbstractSocial {
   private long retryAt;
 
   public TelegramSocial(SocialMessageListener onMessageReceived, SocialButtonListener onButtonClicked) {
+    this(onMessageReceived, onButtonClicked, (provider, sender, username, token) -> false);
+  }
+
+  public TelegramSocial(final SocialMessageListener onMessageReceived, final SocialButtonListener onButtonClicked,
+                        final BotLinkListener links) {
     super(onMessageReceived, onButtonClicked);
+    this.links = links;
   }
 
   @Override
@@ -189,16 +197,28 @@ public class TelegramSocial extends AbstractSocial {
     return player.getTelegramID() != null;
   }
 
-  private void onUpdate(Update update) throws TelegramApiException {
+  private static boolean privateChat(final Message message, final Long sender) {
+    return message != null && sender != null && sender > 0 && message.getChat() != null
+        && message.getChat().isUserChat() && sender.equals(message.getChatId());
+  }
+
+  void onUpdate(Update update) throws TelegramApiException {
     if (update.hasMessage()) {
       Message message = update.getMessage();
-      if (message != null && message.hasText() && message.getChat().isUserChat()) {
-        this.proceedMessage(SocialPlayer.TELEGRAM_DB_FIELD, message.getFrom().getId(), message.getText());
+      if (message != null && message.hasText() && message.getFrom() != null && privateChat(message, message.getFrom().getId())) {
+        final var sender = message.getFrom();
+        final String text = message.getText().strip();
+        if (text.matches("/start [A-Za-z0-9_-]{43}")
+            && this.links.receive(SocialPlayer.DatabaseField.TELEGRAM_ID, sender.getId(),
+                Objects.toString(sender.getUserName(), ""), text.substring("/start ".length()))) {
+          return;
+        }
+        this.proceedMessage(SocialPlayer.TELEGRAM_DB_FIELD, sender.getId(), message.getText());
       }
     }
     if (update.hasCallbackQuery()) {
       CallbackQuery query = update.getCallbackQuery();
-      if (query != null) {
+      if (query != null && query.getFrom() != null && privateChat(query.getMessage(), query.getFrom().getId())) {
         AnswerCallbackQuery answer = new AnswerCallbackQuery();
         answer.setCallbackQueryId(query.getId());
         this.client.execute(answer);

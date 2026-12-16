@@ -18,12 +18,26 @@
 package net.elytrium.limboauth.socialaddon;
 
 import java.sql.Connection;
+import java.sql.DriverManager;
 import java.sql.SQLException;
 import net.elytrium.limboauth.thirdparty.com.j256.ormlite.jdbc.JdbcConnectionSource;
 import net.elytrium.limboauth.thirdparty.com.j256.ormlite.jdbc.JdbcDatabaseConnection;
 import net.elytrium.limboauth.thirdparty.com.j256.ormlite.jdbc.db.PostgresDatabaseType;
 
 final class TestConnectionSource extends JdbcConnectionSource {
+
+  static TestConnectionSource open() throws SQLException {
+    String url = System.getenv("ISLANDIA_SOCIAL_TEST_JDBC_URL");
+    String user = System.getenv().getOrDefault("ISLANDIA_SOCIAL_TEST_JDBC_USER", "social_test");
+    String password = System.getenv().getOrDefault("ISLANDIA_SOCIAL_TEST_JDBC_PASSWORD", "");
+    Connection connection = DriverManager.getConnection(url, user, password);
+    try {
+      return new TestConnectionSource(url, connection);
+    } catch (SQLException exception) {
+      connection.close();
+      throw exception;
+    }
+  }
 
   TestConnectionSource(String url, Connection jdbc) throws SQLException {
     super(url, new PostgresDatabaseType());

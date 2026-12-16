@@ -86,7 +86,7 @@ public class Settings extends YamlConfig {
     public List<String> AFTER_LINKAGE_COMMANDS = List.of("alert {NICKNAME} has linked a social account");
     public List<String> AFTER_UNLINKAGE_COMMANDS = List.of();
     public List<String> START_MESSAGES = List.of("/start", "Начать");
-    public String START_REPLY = "Send '!account link <nickname>' to link your account";
+    public String START_REPLY = "Use /addsocial in game or send '!account link <nickname>' here to confirm your account on the website.";
 
     @Comment("Addon will print all exceptions if this parameter is set to true.")
     public boolean DEBUG = false;
@@ -165,6 +165,8 @@ public class Settings extends YamlConfig {
           "Requires SERVER MEMBERS INTENT to be enabled in the bot settings on the Discord Developer Portal"
       })
       public boolean GUILD_MEMBER_CACHE_ENABLED = true;
+      @Comment("Set only if the callback is registered and Discord omits the redirect list from its application response.")
+      public boolean OAUTH_REDIRECT_READY = false;
       public String NO_ROLES_MESSAGE = "You don't have permission to use commands";
     }
 
@@ -222,7 +224,7 @@ public class Settings extends YamlConfig {
     public static class STRINGS {
 
       @Placeholders({"{NICKNAME}"})
-      public String LINK_CMD_USAGE = "{PRFX} Open a bot below and send '!account link {NICKNAME}'. Then confirm the code in game.";
+      public String LINK_CMD_USAGE = "{PRFX} Select a service below and follow its instructions.";
       public String LINK_NOT_CONFIGURED = "{PRFX} Account linking to this service is not configured.";
       @Placeholders({"{NICKNAME}"})
       public String LINK_CONTACT_HOVER = "Open the bot and send '!account link {NICKNAME}'";
@@ -257,7 +259,7 @@ public class Settings extends YamlConfig {
       @Placeholders({"{IP}", "{LOCATION}"})
       public String NOTIFY_ASK_VALIDATE = "❔ Someone tries to join the server.{NL}🌐 IP: {IP} {LOCATION}{NL}Is it you?";
       public String SOCIAL_UNAVAILABLE = "{PRFX} Your 2FA provider is temporarily unavailable. Please try again later.";
-      public String NOTIFY_ASK_VALIDATE_GAME = "{PRFX} You have 2FA enabled, check your social and validate your login!";
+      public String NOTIFY_ASK_VALIDATE_GAME = "{PRFX} &cYou have 2FA enabled, check your social and validate your login!";
       public String NOTIFY_ASK_YES = "It's me";
       public String NOTIFY_ASK_NO = "It's not me";
       public String NOTIFY_THANKS = "Thanks for verifying your login";
@@ -292,8 +294,8 @@ public class Settings extends YamlConfig {
       public String RESTORE_MSG_PREMIUM = "We can't change your password, {NICKNAME}, perhaps you are a premium player.";
 
       public String INFO_BTN = "Info";
-      @Placeholders({"{NICKNAME}", "{SERVER}", "{IP}", "{LOCATION}", "{NOTIFY_STATUS}", "{BLOCK_STATUS}", "{TOTP_STATUS}"})
-      public String INFO_MSG = "👤 IGN: {NICKNAME}{NL}🌍 Current status: {SERVER}{NL}🌐 IP: {IP} {LOCATION}{NL}⏰ Notifications: {NOTIFY_STATUS}{NL}❌ Blocked: {BLOCK_STATUS}{NL}🔑 2FA: {TOTP_STATUS}";
+      @Placeholders({"{NICKNAME}", "{IP}", "{LOCATION}", "{NOTIFY_STATUS}", "{BLOCK_STATUS}", "{TOTP_STATUS}"})
+      public String INFO_MSG = "👤 IGN: {NICKNAME}{NL}🌐 IP: {IP} {LOCATION}{NL}⏰ Notifications: {NOTIFY_STATUS}{NL}❌ Blocked: {BLOCK_STATUS}{NL}🔑 2FA: {TOTP_STATUS}";
       public String STATUS_OFFLINE = "OFFLINE";
       public String NOTIFY_ENABLED = "Enabled";
       public String NOTIFY_DISABLED = "Disabled";

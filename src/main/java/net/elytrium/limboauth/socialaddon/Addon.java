@@ -32,7 +32,6 @@ import com.velocitypowered.api.plugin.PluginDescription;
 import com.velocitypowered.api.plugin.annotation.DataDirectory;
 import com.velocitypowered.api.proxy.Player;
 import com.velocitypowered.api.proxy.ProxyServer;
-import com.velocitypowered.api.proxy.ServerConnection;
 import com.velocitypowered.api.scheduler.ScheduledTask;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.File;
@@ -340,31 +339,20 @@ public class Addon {
 
       SocialPlayer player = socialPlayerList.get(0);
       Optional<Player> proxyPlayer = this.server.getPlayer(player.getLowercaseNickname());
-      String server;
       String ip;
       String location;
 
       if (proxyPlayer.isPresent()) {
         Player player1 = proxyPlayer.get();
-        Optional<ServerConnection> connection = player1.getCurrentServer();
-
-        if (connection.isPresent()) {
-          server = connection.get().getServerInfo().getName();
-        } else {
-          server = Settings.IMP.MAIN.STRINGS.STATUS_OFFLINE;
-        }
-
         ip = player1.getRemoteAddress().getAddress().getHostAddress();
         location = Optional.ofNullable(this.geoIp).map(nonNullGeo -> nonNullGeo.getLocation(ip)).orElse("");
       } else {
-        server = Settings.IMP.MAIN.STRINGS.STATUS_OFFLINE;
         ip = Settings.IMP.MAIN.STRINGS.STATUS_OFFLINE;
         location = "";
       }
 
       this.socialManager.broadcastMessage(dbField, id, Placeholders.replace(Settings.IMP.MAIN.STRINGS.INFO_MSG,
               player.getLowercaseNickname(),
-              server,
               ip,
               location,
               player.isNotifyEnabled() ? Settings.IMP.MAIN.STRINGS.NOTIFY_ENABLED : Settings.IMP.MAIN.STRINGS.NOTIFY_DISABLED,
@@ -401,7 +389,7 @@ public class Addon {
         );
       }
 
-      this.dao.update(player);
+      this.updateFlag(player, dbField, id, SocialPlayer.BLOCKED_FIELD, player.isBlocked());
     });
 
     this.socialManager.addButtonEvent(TOTP_BTN, (dbField, id) -> {
@@ -429,7 +417,7 @@ public class Addon {
         );
       }
 
-      this.dao.update(player);
+      this.updateFlag(player, dbField, id, SocialPlayer.TOTP_ENABLED_FIELD, player.isTotpEnabled());
     });
 
     this.socialManager.addButtonEvent(NOTIFY_BTN, (dbField, id) -> {
@@ -453,7 +441,7 @@ public class Addon {
         );
       }
 
-      this.dao.update(player);
+      this.updateFlag(player, dbField, id, SocialPlayer.NOTIFY_ENABLED_FIELD, player.isNotifyEnabled());
     });
 
     this.socialManager.addButtonEvent(KICK_BTN, (dbField, id) -> {
@@ -477,8 +465,6 @@ public class Addon {
             Settings.IMP.MAIN.STRINGS.KICK_IS_OFFLINE.replace("{NICKNAME}", player.getLowercaseNickname()), this.keyboard
         );
       }
-
-      this.dao.update(player);
     });
 
     this.socialManager.addButtonEvent(RESTORE_BTN, (dbField, id) -> {
@@ -576,6 +562,16 @@ public class Addon {
     });
   }
 
+  // Writing a stale full row can undo a concurrent provider link or unlink.
+  private void updateFlag(final SocialPlayer player, final String provider, final long id, final String field, final boolean value) throws SQLException {
+    final var update = this.dao.updateBuilder();
+    update.updateColumnValue(field, value);
+    update.where().eq(SocialPlayer.LOWERCASE_NICKNAME_FIELD, player.getLowercaseNickname()).and().eq(provider, id);
+    if (update.update() != 1) {
+      throw new IllegalStateException("Linked account changed");
+    }
+  }
+
   public void onReload() throws SQLException {
     if (this.identity != null) {
       this.identity.close();
@@ -606,6 +602,7 @@ public class Addon {
     }
     this.identity = GameIdentity.open(this, this.plugin, this.dao);
     if (this.identity != null) {
+      this.socialManager.setGameLinks(this.identity.gameLinks());
       this.server.getEventManager().register(this, this.identity);
       this.server.getEventManager().register(this, this.identity.admission());
     }
@@ -613,7 +610,8 @@ public class Addon {
         this.keyboard, this.geoIp
     );
     this.server.getEventManager().register(this, this.authListener);
-    SocialLinkMenu linkMenu = new SocialLinkMenu(Settings.IMP.MAIN, SERIALIZER, this.logger, this.socialManager::getPublicContact);
+    SocialLinkMenu linkMenu = new SocialLinkMenu(Settings.IMP.MAIN, SERIALIZER, this.logger, this.socialManager::getPublicContact,
+        Optional.ofNullable(this.identity).map(GameIdentity::gameLinks));
     this.linkListener = new SocialLinkListener(this.dao, linkMenu, this.logger, System::nanoTime);
     this.server.getEventManager().register(this, this.linkListener);
     this.linkInvitationTask = this.server.getScheduler().buildTask(this, this.linkListener::retryPending)
@@ -694,10 +692,8 @@ public class Addon {
   public void linkSocial(String lowercaseNickname, String dbField, Long id) throws SQLException {
     SocialPlayer socialPlayer = this.dao.queryForId(lowercaseNickname);
     if (socialPlayer == null) {
-      Settings.IMP.MAIN.AFTER_LINKAGE_COMMANDS.forEach(command ->
-          this.server.getCommandManager().executeAsync(p -> Tristate.TRUE, command.replace("{NICKNAME}", lowercaseNickname)));
-
       this.dao.create(new SocialPlayer(lowercaseNickname));
+      this.afterFirstLink(lowercaseNickname);
     } else if (!Settings.IMP.MAIN.ALLOW_ACCOUNT_RELINK && SocialPlayer.DatabaseField.valueOf(dbField).getIdFor(socialPlayer) != null) {
       this.socialManager.broadcastMessage(dbField, id, Settings.IMP.MAIN.STRINGS.LINK_ALREADY);
       return;
@@ -707,6 +703,11 @@ public class Addon {
     updateBuilder.where().eq(SocialPlayer.LOWERCASE_NICKNAME_FIELD, lowercaseNickname);
     updateBuilder.updateColumnValue(dbField, id);
     updateBuilder.update();
+  }
+
+  void afterFirstLink(final String nickname) {
+    Settings.IMP.MAIN.AFTER_LINKAGE_COMMANDS.forEach(command ->
+        this.server.getCommandManager().executeAsync(p -> Tristate.TRUE, command.replace("{NICKNAME}", nickname)));
   }
 
   public Integer getCode(String nickname) {

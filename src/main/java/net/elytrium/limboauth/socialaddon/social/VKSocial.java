@@ -40,9 +40,11 @@ import net.elytrium.limboauth.socialaddon.Settings;
 import net.elytrium.limboauth.socialaddon.model.SocialPlayer;
 
 public class VKSocial extends AbstractSocial {
+  private static final int GROUP_PEER_START = 2_000_000_000;
   private static final int POLL_WAIT_SECONDS = 25;
   private static final int INITIAL_RETRY_SECONDS = 5;
   private static final int MAXIMUM_RETRY_SECONDS = 60;
+  private final BotLinkListener links;
   private final boolean enabled = Settings.IMP.MAIN.VK.ENABLED;
   private final String token = Settings.IMP.MAIN.VK.TOKEN;
   private volatile VkTransport transport;
@@ -53,7 +55,13 @@ public class VKSocial extends AbstractSocial {
   private volatile long lastPoll;
 
   public VKSocial(SocialMessageListener onMessageReceived, SocialButtonListener onButtonClicked) {
+    this(onMessageReceived, onButtonClicked, (provider, sender, username, token) -> false);
+  }
+
+  public VKSocial(final SocialMessageListener onMessageReceived, final SocialButtonListener onButtonClicked,
+                  final BotLinkListener links) {
     super(onMessageReceived, onButtonClicked);
+    this.links = links;
   }
 
   @Override
@@ -251,9 +259,20 @@ public class VKSocial extends AbstractSocial {
     if (messageNew.has("message")) {
       JsonObject message = messageNew.get("message").getAsJsonObject();
 
-      if (message.has("text")) {
-        this.proceedMessage(SocialPlayer.VK_DB_FIELD, message.get("from_id").getAsLong(), message.get("text").getAsString());
+      if (!message.has("from_id") || !message.has("peer_id") || !message.has("text")) {
+        return;
       }
+      final long sender = message.get("from_id").getAsLong();
+      if (sender <= 0 || sender != message.get("peer_id").getAsLong() || sender >= GROUP_PEER_START) {
+        return;
+      }
+      if (message.has("ref") && message.get("ref").isJsonPrimitive()) {
+        final String token = message.get("ref").getAsString();
+        if (token.matches("[A-Za-z0-9_-]{43}") && this.links.receive(SocialPlayer.DatabaseField.VK_ID, sender, "", token)) {
+          return;
+        }
+      }
+      this.proceedMessage(SocialPlayer.VK_DB_FIELD, sender, message.get("text").getAsString());
     }
   }
 
@@ -263,6 +282,9 @@ public class VKSocial extends AbstractSocial {
       String eventId = messageEvent.get("event_id").getAsString();
       int userId = messageEvent.get("user_id").getAsInt();
       int peerId = messageEvent.get("peer_id").getAsInt();
+      if (userId <= 0 || peerId != userId || userId >= GROUP_PEER_START) {
+        return;
+      }
 
       try {
         this.vk.messages()

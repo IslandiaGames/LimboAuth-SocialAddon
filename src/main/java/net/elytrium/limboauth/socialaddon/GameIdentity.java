@@ -35,11 +35,9 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.security.SecureRandom;
 import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Duration;
-import java.util.Base64;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -47,7 +45,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -59,11 +56,13 @@ import net.elytrium.limboauth.event.PreAuthorizationEvent;
 import net.elytrium.limboauth.handler.AuthSessionHandler;
 import net.elytrium.limboauth.model.RegisteredPlayer;
 import net.elytrium.limboauth.socialaddon.model.SocialPlayer;
+import net.elytrium.limboauth.socialaddon.model.SocialPlayer.DatabaseField;
 import net.elytrium.limboauth.thirdparty.com.j256.ormlite.dao.Dao;
 import net.elytrium.limboauth.thirdparty.com.j256.ormlite.field.SqlType;
 import net.elytrium.limboauth.thirdparty.com.j256.ormlite.stmt.SelectArg;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.event.ClickEvent;
+import net.kyori.adventure.text.format.NamedTextColor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -71,10 +70,11 @@ public final class GameIdentity implements AutoCloseable {
 
   private static final Gson JSON = new Gson();
   private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(12);
+  // Must expire strictly before the identity service's two-minute security-operation lease.
+  private static final long LINK_BUDGET_NANOS = Duration.ofSeconds(30).toNanos();
   // A full guild refresh can require several batches of privilege and leaderboard reads.
   private static final Duration DISCORD_SYNC_TIMEOUT = Duration.ofMinutes(1);
   private static final Logger LOGGER = LoggerFactory.getLogger(GameIdentity.class);
-  private static final SecureRandom RANDOM = new SecureRandom();
   private final Addon addon;
   private final LimboAuth auth;
   private final Dao<SocialPlayer, String> socials;
@@ -85,13 +85,13 @@ public final class GameIdentity implements AutoCloseable {
   private final ScheduledExecutorService worker = Executors.newScheduledThreadPool(4);
   private final ThreadPoolExecutor requests = new ThreadPoolExecutor(2, 6, 30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(24));
   private final GameAdmission admission;
-  private final Map<String, Binding> bindings = new ConcurrentHashMap<>();
+  private final SocialLinkCache linkCache = new SocialLinkCacheImplementation(Clock.systemUTC());
+  private final SocialLinkRepository linkRepository;
+  private final GameLinkService gameLinks;
   private final StaffGroupSync groups;
   private final DiscordGuildSync discord;
   private final StaffGroupSyncLog groupLog = new StaffGroupSyncLog(LOGGER, Clock.systemUTC());
   private final HttpServer server;
-
-  private record Binding(String nick, String field, long id, long until) { }
 
   GameIdentity(Addon addon, LimboAuth auth, Dao<SocialPlayer, String> socials, LimboFactory limbo, String key,
                URI service, String accountUrl, InetSocketAddress address) throws IOException {
@@ -110,6 +110,12 @@ public final class GameIdentity implements AutoCloseable {
     this.admission = new GameAdmission(this, auth, limbo, this.worker);
     this.server = HttpServer.create(address, 16);
     var manager = addon.getSocialManager();
+    this.linkRepository = new SocialLinkRepository(socials);
+    final String command = Settings.IMP.MAIN == null ? new Settings.MAIN().LINKAGE_MAIN_CMD : Settings.IMP.MAIN.LINKAGE_MAIN_CMD;
+    this.gameLinks = new GameLinkService(this.linkCache, accountUrl, command, manager, this.requests, this::bindGame);
+    if (manager != null && manager.discord().isEnabled()) {
+      manager.discord().configureCallback(URI.create(accountUrl).resolve("/api/identity/discord-callback").toString());
+    }
     this.discord = manager != null && manager.discord().isEnabled()
         ? new DiscordGuildSync(manager.discord()::connectedClient, socials, this::post, addon.discordStateFile()) : null;
     this.server.setExecutor(this.requests);
@@ -146,6 +152,18 @@ public final class GameIdentity implements AutoCloseable {
 
   GameAdmission admission() {
     return this.admission;
+  }
+
+  SocialLinkCache linkCache() {
+    return this.linkCache;
+  }
+
+  GameLinkService gameLinks() {
+    return this.gameLinks;
+  }
+
+  public void decideLink(final Player player, final String token, final boolean approve) {
+    this.gameLinks.decideGame(player, token, approve);
   }
 
   int port() {
@@ -187,6 +205,17 @@ public final class GameIdentity implements AutoCloseable {
   }
 
   private Object execute(String path, JsonObject body) throws SQLException {
+    if ("/v1/discord/link-preview".equals(path)) {
+      final String nickname = this.linkCache.previewDiscord(DiscordSnapshot.string(body.get("token")));
+      final String clientId = this.addon.getSocialManager().discord().oauthClient().orElseThrow(IllegalArgumentException::new);
+      return Map.of("nickname", nickname, "clientId", clientId);
+    }
+    if ("/v1/discord/link".equals(path)) {
+      final String token = DiscordSnapshot.string(body.get("token"));
+      final String id = DiscordSnapshot.id(body.get("discordId"));
+      final String username = DiscordSnapshot.string(body.get("username"));
+      return Map.of("nickname", this.gameLinks.discord(token, id, username));
+    }
     if ("/v1/discord/roles".equals(path) || "/v1/discord/voice-channels".equals(path)) {
       if (this.discord == null) {
         throw new IllegalStateException("Discord is disabled");
@@ -275,6 +304,7 @@ public final class GameIdentity implements AutoCloseable {
       }
       case "/v1/validate-password" -> this.validatePassword(body.get("password").getAsString());
       case "/v1/reset" -> {
+        this.linkCache.restrict(UUID.fromString(player.getUuid()));
         String password = body.get("password").getAsString();
         this.validatePassword(password);
         var update = this.auth.getPlayerDao().updateBuilder();
@@ -292,6 +322,7 @@ public final class GameIdentity implements AutoCloseable {
       }
       case "/v1/revoke" -> this.revoke(nick);
       case "/v1/factor" -> {
+        this.linkCache.restrict(UUID.fromString(player.getUuid()));
         if (social != null) {
           var update = this.socials.updateBuilder();
           update.updateColumnValue(SocialPlayer.TOTP_ENABLED_FIELD, body.get("enabled").getAsBoolean());
@@ -312,8 +343,13 @@ public final class GameIdentity implements AutoCloseable {
         }
         return channels;
       }
+      case "/v1/channel-preview" -> {
+        final var contact = this.linkCache.web(nick, body.get("token").getAsString(), false);
+        return Map.of("service", contact.field().name(), "username", "ID " + contact.id());
+      }
       case "/v1/channel" -> {
         this.channel(nick, body, social);
+        this.linkCache.restrict(UUID.fromString(player.getUuid()));
         this.refreshDiscord();
       }
       default -> throw new IllegalArgumentException();
@@ -329,18 +365,12 @@ public final class GameIdentity implements AutoCloseable {
     }
   }
 
-  private synchronized void channel(String nick, JsonObject body, SocialPlayer social) throws SQLException {
+  private void channel(String nick, JsonObject body, SocialPlayer social) throws SQLException {
     String raw = body.get("token").getAsString();
     if (!raw.isEmpty()) {
-      Binding binding = this.bindings.get(raw);
-      if (binding == null || binding.until() <= System.currentTimeMillis() || !nick.equals(binding.nick())
-          || !this.socials.queryForEq(binding.field(), binding.id()).isEmpty()
-          || social != null && SocialPlayer.DatabaseField.valueOf(binding.field()).getIdFor(social) != null) {
-        throw new IllegalArgumentException();
-      }
-      this.addon.linkSocial(nick, binding.field(), binding.id());
-      this.addon.getSocialManager().registerHook(binding.field(), binding.id());
-      this.bindings.remove(raw);
+      final var contact = this.linkCache.web(nick, raw, true);
+      final var result = this.linkRepository.bind(nick, contact.field(), contact.id(), () -> true);
+      this.linked(nick, contact, result);
     } else {
       var field = SocialPlayer.DatabaseField.valueOf(body.get("field").getAsString());
       if (social == null || field.getIdFor(social) == null) {
@@ -356,18 +386,71 @@ public final class GameIdentity implements AutoCloseable {
     }
   }
 
-  public synchronized void inviteChannel(String nickname, String field, long id) {
-    this.bindings.values().removeIf(value -> value.until() <= System.currentTimeMillis() || value.field().equals(field) && value.id() == id);
-    if (!nickname.matches("[a-zA-Z0-9_]{1,16}") || this.bindings.size() >= 2048) {
-      this.addon.getSocialManager().broadcastMessage(field, id, "Отправьте команду привязки со своим игровым ником.");
-      return;
+  public void inviteChannel(final String nickname, final String field, final long id) {
+    if (nickname.matches("[a-zA-Z0-9_]{1,16}")) {
+      final var contact = new SocialLinkCache.Contact(DatabaseField.valueOf(field), id, "");
+      final var token = this.linkCache.offerWeb(nickname.toLowerCase(Locale.ROOT), contact);
+      if (token.isPresent()) {
+        this.addon.getSocialManager().broadcastMessage(field, id,
+            "Подтвердите привязку к " + nickname + " в течение 5 минут: " + this.accountUrl + "#social=" + token.get());
+        return;
+      }
     }
-    byte[] bytes = new byte[32];
-    RANDOM.nextBytes(bytes);
-    String raw = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
-    this.bindings.put(raw, new Binding(nickname.toLowerCase(Locale.ROOT), field, id, System.currentTimeMillis() + 300000));
-    this.addon.getSocialManager().broadcastMessage(field, id,
-        "Подтвердите привязку к " + nickname + " в течение 5 минут: " + this.accountUrl + "#social=" + raw);
+    this.addon.getSocialManager().broadcastMessage(field, id, "Отправьте команду привязки со своим игровым ником.");
+  }
+
+  private void bindGame(final SocialLinkCache.Request request) throws SQLException {
+    final var session = request.session();
+    final String nick = session.player().getUsername().toLowerCase(Locale.ROOT);
+    final var account = this.auth.getPlayerDao().queryForId(nick);
+    if (account == null || !session.id().toString().equalsIgnoreCase(account.getUuid())) {
+      throw new IllegalArgumentException("Account changed");
+    }
+    final var contact = request.contact();
+    if (!this.linkRepository.available(nick, contact.field(), contact.id()) || !this.linkCache.current(session)) {
+      throw new IllegalArgumentException("Social binding unavailable");
+    }
+    final long started = System.nanoTime();
+    final var lease = this.post("channel-changing", Map.of("id", session.id(), "field", contact.field().name()));
+    final var value = lease.get("operation");
+    if (value == null || !value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString()) {
+      throw new IllegalArgumentException("No channel reservation");
+    }
+    final UUID operation = UUID.fromString(value.getAsString());
+    if (!operation.toString().equals(value.getAsString())) {
+      throw new IllegalArgumentException("Invalid channel reservation");
+    }
+    final SocialLinkRepository.Result result;
+    try {
+      result = this.linkRepository.bind(nick, contact.field(), contact.id(),
+          () -> this.linkCache.current(session) && System.nanoTime() - started < LINK_BUDGET_NANOS);
+    } finally {
+      this.channelChanged(session.id(), contact.field(), operation);
+    }
+    this.linked(nick, contact, result);
+    this.refreshDiscord();
+  }
+
+  private void linked(final String nick, final SocialLinkCache.Contact contact, final SocialLinkRepository.Result result) {
+    if (result == SocialLinkRepository.Result.REJECTED) {
+      throw new IllegalArgumentException("Social binding conflict");
+    }
+    if (result == SocialLinkRepository.Result.CREATED) {
+      this.addon.afterFirstLink(nick);
+    }
+    final var manager = this.addon.getSocialManager();
+    manager.registerHook(contact.field().name(), contact.id());
+    manager.broadcastMessage(contact.field().name(), contact.id(),
+        "✅ Аккаунт " + nick + " успешно привязан к Islandia. Управление аккаунтом доступно в меню ниже.", this.addon.getKeyboard());
+  }
+
+  private void channelChanged(final UUID id, final DatabaseField provider, final UUID operation) {
+    try {
+      this.post("channel-changed", Map.of("id", id, "operation", operation));
+    } catch (RuntimeException failure) {
+      // The operation expires on its own. Never replay the binding on acknowledgement failure.
+      LOGGER.warn("Could not notify identity service about linked channel provider={} reason={}", provider, failure.getClass().getSimpleName());
+    }
   }
 
   private void revoke(String nick) {
@@ -382,7 +465,7 @@ public final class GameIdentity implements AutoCloseable {
   @Subscribe
   public void loginHelp(PreAuthorizationEvent event) {
     Player player = event.getPlayer();
-    player.sendMessage(Component.text("Забыли пароль? Восстановить доступ")
+    player.sendMessage(Component.text("Забыли пароль? Восстановить доступ", NamedTextColor.GREEN)
         .clickEvent(ClickEvent.openUrl(this.accountUrl + "?forgot=1&nickname=" + player.getUsername())));
   }
 
@@ -411,6 +494,7 @@ public final class GameIdentity implements AutoCloseable {
   public void passwordChanged(ChangePasswordEvent event) {
     var id = event.getPlayerInfo().getUuid();
     if (id != null && !id.isBlank()) {
+      this.linkCache.restrict(UUID.fromString(id));
       this.post("changed", Map.of("id", id));
     }
   }
@@ -495,6 +579,7 @@ public final class GameIdentity implements AutoCloseable {
     if (this.discord != null) {
       this.discord.close();
     }
+    this.linkCache.close();
     this.admission.close();
     this.server.stop(0);
     this.worker.shutdown();

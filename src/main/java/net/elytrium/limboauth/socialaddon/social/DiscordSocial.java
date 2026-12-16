@@ -21,6 +21,7 @@ import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -63,11 +64,23 @@ public class DiscordSocial extends AbstractSocial {
   private final List<String> removedRoles = List.copyOf(Settings.IMP.MAIN.DISCORD.ON_PLAYER_REMOVED);
   private final List<Object> requiredRoles = List.copyOf(Settings.IMP.MAIN.DISCORD.REQUIRED_ROLES);
   private volatile JDA jda;
+  private volatile String callback = "";
+  private volatile boolean redirectReady;
+  private final boolean redirectConfigured = Settings.IMP.MAIN.DISCORD.OAUTH_REDIRECT_READY;
   private List<RoleAction> onPlayerAddedRoleActions;
   private List<RoleAction> onPlayerRemovedRoleActions;
 
   public DiscordSocial(SocialMessageListener onMessageReceived, SocialButtonListener onButtonClicked) {
     super(onMessageReceived, onButtonClicked);
+  }
+
+  public void configureCallback(final String callback) {
+    this.callback = callback;
+  }
+
+  public Optional<String> oauthClient() {
+    final JDA client = this.connectedClient();
+    return this.redirectReady && client != null ? Optional.of(client.getSelfUser().getId()) : Optional.empty();
   }
 
   public JDA connectedClient() {
@@ -125,6 +138,9 @@ public class DiscordSocial extends AbstractSocial {
       if (this.jda.getStatus() != JDA.Status.CONNECTED) {
         throw new TimeoutException("Discord initialization did not complete");
       }
+      // Required guild roles are checked on the message path only. Never bypass that policy via OAuth.
+      this.redirectReady = !this.callback.isBlank() && this.requiredRoles.isEmpty()
+          && DiscordRedirect.ready(this.jda, this.token, this.callback, this.redirectConfigured);
       this.setPublicContact("https://discord.com/users/" + this.jda.getSelfUser().getId());
       this.jda.removeEventListener(connection);
     } catch (LoginException | InterruptedException | TimeoutException error) {
@@ -152,6 +168,7 @@ public class DiscordSocial extends AbstractSocial {
 
   @Override
   public void stop() {
+    this.redirectReady = false;
     if (this.jda != null) {
       this.jda.shutdownNow();
     }
@@ -277,7 +294,7 @@ public class DiscordSocial extends AbstractSocial {
     @Override
     public void onMessageReceived(@NotNull MessageReceivedEvent event) {
       User user = event.getAuthor();
-      if (user.getIdLong() == event.getJDA().getSelfUser().getIdLong()) {
+      if (event.isFromGuild() || user.isBot()) {
         return;
       }
 
@@ -296,6 +313,9 @@ public class DiscordSocial extends AbstractSocial {
 
     @Override
     public void onButtonInteraction(@NotNull ButtonInteractionEvent event) {
+      if (event.isFromGuild() || event.getUser().isBot()) {
+        return;
+      }
       event.deferEdit().queue();
       this.onButtonClicked.accept(SocialPlayer.DISCORD_DB_FIELD, event.getUser().getIdLong(), event.getButton().getId());
     }

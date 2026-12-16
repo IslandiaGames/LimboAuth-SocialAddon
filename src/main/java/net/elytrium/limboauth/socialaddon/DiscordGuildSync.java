@@ -21,6 +21,7 @@ import com.google.gson.JsonObject;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.sql.SQLException;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -89,7 +90,11 @@ final class DiscordGuildSync implements AutoCloseable {
     if (guild == null) {
       throw new IllegalArgumentException("Unknown Discord guild");
     }
-    return DiscordAssignments.roles(guild);
+    try {
+      return DiscordAssignments.roles(guild, DiscordState.load(this.file).topRoles(guildId));
+    } catch (IOException failure) {
+      throw new IllegalStateException("Cannot verify Discord role ownership", failure);
+    }
   }
 
   List<DiscordVoiceRooms.Option> voiceChannels(String guildId) {
@@ -148,11 +153,18 @@ final class DiscordGuildSync implements AutoCloseable {
     var links = this.links();
     var response = this.post.apply("discord/sync", Map.of("links", links.values()));
     var snapshot = DiscordSnapshot.parse(response, links);
+    var awards = DiscordTopRoles.parse(response, links.keySet());
     if (!this.current(client, revision)) {
       return;
     }
     var state = DiscordState.load(this.file);
     state.accept(snapshot);
+    if (!Collections.disjoint(snapshot.roleIds(), state.topRoles(snapshot.guildId()).keySet())) {
+      throw new IllegalStateException("A Discord leaderboard role cannot be a manual rule");
+    }
+    if (client.getGuildById(snapshot.guildId()) == null) {
+      throw new IllegalStateException("Configured Discord guild unavailable");
+    }
     this.profiles.select(snapshot.guildId());
     state.save(this.file);
     this.rooms.select(snapshot.guildId(), response);
@@ -179,7 +191,8 @@ final class DiscordGuildSync implements AutoCloseable {
         // A missing privileged intent must not affect login messages or cause revocations from an incomplete cache.
         continue;
       }
-      if (this.apply(guild, state, snapshot, revision)) {
+      var catalog = awards.available() && !id.equals(snapshot.guildId()) ? DiscordTopRoles.EMPTY : awards;
+      if (this.apply(guild, state, snapshot, catalog, revision)) {
         if (registered && !id.equals(snapshot.guildId())) {
           state.removeIfEmpty(id);
         }
@@ -195,24 +208,43 @@ final class DiscordGuildSync implements AutoCloseable {
     }
   }
 
-  private boolean apply(Guild guild, DiscordState state, DiscordSnapshot snapshot, long revision) throws IOException {
+  private boolean apply(Guild guild, DiscordState state, DiscordSnapshot snapshot, DiscordTopRoles catalog, long revision) throws IOException {
+    boolean complete;
+    var client = guild.getJDA();
+    try {
+      var progress = DiscordRoleCatalog.reconcile(guild, catalog, state, this.file,
+          () -> this.current(client, revision) && client.getGuildById(guild.getId()) == guild);
+      if (progress == DiscordRoleCatalog.Progress.MORE) {
+        this.requested.set(true);
+      }
+      complete = progress != DiscordRoleCatalog.Progress.BLOCKED;
+    } catch (RuntimeException failure) {
+      // A Discord outage must neither remove existing awards nor prevent unrelated nickname and privilege changes.
+      catalog = DiscordTopRoles.UNAVAILABLE;
+      complete = false;
+    }
+    if (!this.current(client, revision) || client.getGuildById(guild.getId()) != guild) {
+      return false;
+    }
+    if (catalog.available() && !guild.isLoaded()) {
+      return false;
+    }
     var tracked = state.members(guild.getId());
-    var changes = DiscordAssignments.prepare(guild, tracked, snapshot);
-    if (!this.current(guild.getJDA(), revision)) {
+    var changes = DiscordAssignments.prepare(guild, tracked, snapshot, catalog.grants(state.topRoles(guild.getId())));
+    if (!this.current(client, revision)) {
       return false;
     }
     if (changes.isEmpty()) {
-      return true;
+      return complete;
     }
     // Record ownership before the first remote mutation. An interrupted batch can then undo even an unacknowledged grant.
     state.save(this.file);
-    boolean complete = true;
     for (var change : changes) {
       if (!this.current(guild.getJDA(), revision)) {
         return false;
       }
       try {
-        if (change.apply(() -> this.current(guild.getJDA(), revision))) {
+        if (change.apply(() -> this.current(client, revision) && client.getGuildById(guild.getId()) == guild)) {
           change.commit(tracked);
         } else {
           complete = false;

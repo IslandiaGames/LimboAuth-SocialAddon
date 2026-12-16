@@ -39,6 +39,7 @@ import org.slf4j.Logger;
 public final class SocialLinkMenu {
 
   private final Serializer serializer;
+  private final Optional<GameLinkService> links;
   private final List<Contact> contacts;
   private final Function<String, Optional<String>> discoveredContacts;
   private final String usage;
@@ -49,6 +50,12 @@ public final class SocialLinkMenu {
 
   public SocialLinkMenu(Settings.MAIN settings, Serializer serializer, Logger logger,
                         Function<String, Optional<String>> discoveredContacts) {
+    this(settings, serializer, logger, discoveredContacts, Optional.empty());
+  }
+
+  SocialLinkMenu(final Settings.MAIN settings, final Serializer serializer, final Logger logger,
+                 final Function<String, Optional<String>> discoveredContacts, final Optional<GameLinkService> links) {
+    this.links = links;
     this.serializer = serializer;
     this.discoveredContacts = discoveredContacts;
     this.usage = settings.STRINGS.LINK_CMD_USAGE;
@@ -101,6 +108,10 @@ public final class SocialLinkMenu {
         .append(this.buttons(player, resolved, linkedServices)));
   }
 
+  public boolean ready(final Player player) {
+    return this.links.map(service -> service.admitted(player)).orElse(true);
+  }
+
   public boolean isAnnouncementAvailable() {
     return !this.announcement.equals(Component.empty()) && !this.resolveContacts().isEmpty();
   }
@@ -143,12 +154,15 @@ public final class SocialLinkMenu {
       if (linkedServices.contains(provider.dbField)) {
         label = label.append(Component.text(" ✓", NamedTextColor.GREEN));
       }
+      final Optional<String> invitation = this.links.filter(service -> !linkedServices.contains(provider.dbField))
+          .flatMap(service -> service.issue(player, provider.dbField, contact.url()));
+      final String hint = invitation.isPresent() ? provider.hint()
+          : (provider == Provider.DISCORD ? this.discordHover : this.hover).replace("{NICKNAME}", player.getUsername());
       Component button = Component.text("[", NamedTextColor.WHITE)
           .append(label).append(Component.text("]", NamedTextColor.WHITE))
           .decorate(TextDecoration.BOLD)
-          .clickEvent(ClickEvent.openUrl(contact.url()))
-          .hoverEvent(this.serializer.deserialize((provider == Provider.DISCORD ? this.discordHover : this.hover)
-              .replace("{NICKNAME}", player.getUsername())));
+          .clickEvent(ClickEvent.openUrl(invitation.orElse(contact.url())))
+          .hoverEvent(this.serializer.deserialize(hint));
       result = result.append(button);
     }
     return result;
@@ -172,6 +186,14 @@ public final class SocialLinkMenu {
       this.alias = alias;
       this.dbField = dbField;
       this.color = color;
+    }
+
+    private String hint() {
+      return switch (this) {
+        case DISCORD -> "Авторизуйтесь в Discord и подтвердите привязку в игре.";
+        case TELEGRAM -> "Нажмите «Запустить» в Telegram. Подтвердите привязку у бота и в игре.";
+        case VK -> "Нажмите «Начать» или напишите боту. Подтвердите привязку у бота и в игре.";
+      };
     }
 
     private static Optional<Provider> fromAlias(String alias) {

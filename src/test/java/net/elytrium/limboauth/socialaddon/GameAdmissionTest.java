@@ -153,6 +153,7 @@ class GameAdmissionTest {
     this.gate.entered(new ServerPostConnectEvent(this.player, null));
     this.gate.entered(new ServerPostConnectEvent(this.player, this.lobby));
     assertThat(this.calls).containsExactly("start", "poll", "poll", "finish");
+    assertThat(this.identity.linkCache().issue(this.player, SocialPlayer.DatabaseField.DISCORD_ID)).isPresent();
   }
 
   @ParameterizedTest
@@ -200,6 +201,24 @@ class GameAdmissionTest {
     this.poll.set("expired");
     assertThat(this.mayConnect()).isFalse();
     assertThat(this.calls).doesNotContain("finish");
+  }
+
+  @Test
+  void consumed_cached_login_keeps_only_the_site_fallback() throws Exception {
+    this.trusted = true;
+    this.poll.set("approved");
+    this.gate.queue(this.login);
+    this.next();
+    this.awaitRelease();
+    assertThat(this.mayConnect()).isTrue();
+    assertThat(this.identity.linkCache().admitted(this.player)).isFalse();
+    this.gate.entered(new ServerPostConnectEvent(this.player, null));
+    assertThat(this.identity.linkCache().admitted(this.player)).isTrue();
+    assertThat(this.identity.linkCache().issue(this.player, SocialPlayer.DatabaseField.VK_ID)).isEmpty();
+    final var disconnect = mock(DisconnectEvent.class);
+    when(disconnect.getPlayer()).thenReturn(this.player);
+    this.gate.left(disconnect);
+    assertThat(this.identity.linkCache().admitted(this.player)).isFalse();
   }
 
   @Test
@@ -291,6 +310,8 @@ class GameAdmissionTest {
         assertThat(body.get("ip").getAsString()).isEqualTo("192.0.2.8");
         response.addProperty("state", this.trusted ? "approved" : fresh ? "pending" : "password");
         response.addProperty("attempt", "fixture-attempt");
+        response.addProperty("linkAllowed", fresh);
+        response.addProperty("discordLinkEnabled", true);
       } else if ("poll".equals(action)) {
         this.pollReceived.complete(null);
         if (this.holdPoll) {

@@ -46,7 +46,12 @@ public class ValidateLinkCommand implements SimpleCommand {
     if (source instanceof Player) {
       Player player = (Player) source;
 
-      if (args.length == 0) {
+      final var identity = this.addon.identity();
+      if (identity != null && args.length == 2 && ("accept".equals(args[0]) || "decline".equals(args[0]))) {
+        identity.decideLink(player, args[1], "accept".equals(args[0]));
+        return;
+      }
+      if (args.length == 0 || identity != null) {
         this.sendUsage(player, invocation.alias());
       } else {
         try {

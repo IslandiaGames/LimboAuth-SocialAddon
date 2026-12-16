@@ -45,14 +45,28 @@ public class SocialManager {
   private final SocialStatusWriter status;
   private final Logger logger;
   private volatile boolean stopped;
+  private volatile Optional<GameLinkService> links = Optional.empty();
 
   public SocialManager(Logger logger, Path statusPath) {
     this.logger = logger;
     this.providers = List.of(
         new SocialRuntime("discord", this.discord, logger),
-        new SocialRuntime("telegram", new TelegramSocial(this::onMessageReceived, this::onButtonClicked), logger),
-        new SocialRuntime("vk", new VKSocial(this::onMessageReceived, this::onButtonClicked), logger));
+        new SocialRuntime("telegram", new TelegramSocial(this::onMessageReceived, this::onButtonClicked, this::onLink), logger),
+        new SocialRuntime("vk", new VKSocial(this::onMessageReceived, this::onButtonClicked, this::onLink), logger));
     this.status = new SocialStatusWriter(statusPath, this.providers, logger, Clock.systemUTC());
+  }
+
+  void setGameLinks(final GameLinkService links) {
+    this.links = Optional.of(links);
+  }
+
+  private boolean onLink(final SocialPlayer.DatabaseField provider, final long sender, final String username, final String token) {
+    final var current = this.links;
+    if (this.stopped || current.isEmpty()) {
+      return false;
+    }
+    current.get().startBot(provider, sender, username, token);
+    return true;
   }
 
   DiscordSocial discord() {
@@ -81,6 +95,9 @@ public class SocialManager {
 
   private void onButtonClicked(String dbField, Long id, String buttonId) {
     if (this.stopped) {
+      return;
+    }
+    if (buttonId == null || this.links.filter(service -> service.decideBot(dbField, id, buttonId)).isPresent()) {
       return;
     }
     SocialButtonListenerAdapter buttonListenerAdapter = this.buttonEvents.get(buttonId);

@@ -23,6 +23,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 
@@ -31,6 +32,8 @@ final class DiscordState {
   private static final Gson JSON = new Gson();
   private long version = -1;
   private final Map<String, Map<String, Managed>> guilds = new HashMap<>();
+  // Guild -> Discord role ID -> stable Staff key. Existing member-only files start with no owned roles.
+  private final Map<String, Map<String, String>> topRoles = new HashMap<>();
 
   record Managed(Set<String> roles, Nickname nickname) {
 
@@ -67,8 +70,43 @@ final class DiscordState {
       if (state == null || state.guilds == null || state.version < 0) {
         throw new IOException("Invalid Discord state");
       }
+      state.validateTopRoles();
       return state;
     }
+  }
+
+  private void validateTopRoles() throws IOException {
+    if (this.topRoles == null || !this.guilds.keySet().containsAll(this.topRoles.keySet())) {
+      throw new IOException("Invalid Discord leaderboard state");
+    }
+    var ids = new HashSet<String>();
+    for (var entry : this.topRoles.entrySet()) {
+      var roles = entry.getValue();
+      if (roles == null || roles.size() > DiscordTopRoles.ROLE_LIMIT || new HashSet<>(roles.values()).size() != roles.size()) {
+        throw new IOException("Inconsistent Discord leaderboard registry");
+      }
+      for (var role : roles.entrySet()) {
+        String id = role.getKey();
+        if (!id.matches("[1-9][0-9]{0,19}") || id.equals(entry.getKey()) || !ids.add(id) || !DiscordTopRoles.validKey(role.getValue())) {
+          throw new IOException("Invalid Discord leaderboard ownership");
+        }
+      }
+    }
+  }
+
+  Map<String, String> topRoles(String guildId) {
+    return Map.copyOf(this.topRoles.getOrDefault(guildId, Map.of()));
+  }
+
+  void created(String guildId, String roleId, String key) {
+    var roles = this.topRoles.computeIfAbsent(guildId, ignored -> new HashMap<>());
+    if (roles.containsValue(key) || roles.putIfAbsent(roleId, key) != null) {
+      throw new IllegalStateException("Conflicting Discord leaderboard ownership");
+    }
+  }
+
+  void retired(String guildId, String roleId, String key) {
+    this.topRoles.get(guildId).remove(roleId, key);
   }
 
   void save(Path file) throws IOException {
@@ -109,7 +147,8 @@ final class DiscordState {
   }
 
   void removeIfEmpty(String guildId) {
-    if (this.members(guildId).isEmpty()) {
+    if (this.members(guildId).isEmpty() && this.topRoles(guildId).isEmpty()) {
+      this.topRoles.remove(guildId);
       this.guilds.remove(guildId);
     }
   }

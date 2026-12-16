@@ -21,7 +21,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -48,6 +47,7 @@ import org.junit.jupiter.params.provider.ValueSource;
     disabledReason = "Requires a dedicated local PostgreSQL database named islandia_social_unlink_test")
 class SocialUnlinkPostgresTest {
 
+  private final Settings.MAIN originalSettings = Settings.IMP.MAIN;
   private TestConnectionSource source;
   private Dao<SocialPlayer, String> dao;
   private SocialUnlinkRepository repository;
@@ -55,7 +55,8 @@ class SocialUnlinkPostgresTest {
 
   @BeforeEach
   void createSchema() throws Exception {
-    this.source = connectionSource();
+    Settings.IMP.MAIN = new Settings.MAIN();
+    this.source = TestConnectionSource.open();
     // SocialAddon owns its table through ORMLite, with the same creation path used by Addon.onReload.
     TableUtils.createTable(this.source, SocialPlayer.class);
     this.schemaCreated = true;
@@ -65,6 +66,7 @@ class SocialUnlinkPostgresTest {
 
   @AfterEach
   void removeSchema() throws Exception {
+    Settings.IMP.MAIN = this.originalSettings;
     if (this.source != null) {
       try {
         if (this.schemaCreated) {
@@ -76,13 +78,37 @@ class SocialUnlinkPostgresTest {
     }
   }
 
+  @Test
+  void fresh_links_reject_stale_sessions_and_rebinding_and_preserve_existing_protection() throws Exception {
+    final var links = new SocialLinkRepository(this.dao);
+    assertThat(links.bind("first", DatabaseField.TELEGRAM_ID, 10L, () -> false)).isEqualTo(SocialLinkRepository.Result.REJECTED);
+    assertThat(this.dao.countOf()).isZero();
+    assertThat(links.bind("first", DatabaseField.TELEGRAM_ID, 10L, () -> true)).isEqualTo(SocialLinkRepository.Result.CREATED);
+    final var first = this.dao.queryForId("first");
+    first.setTotpEnabled(true);
+    first.setNotifyEnabled(false);
+    this.dao.update(first);
+    assertThat(links.bind("first", DatabaseField.TELEGRAM_ID, 20L, () -> true)).isEqualTo(SocialLinkRepository.Result.REJECTED);
+    assertThat(links.bind("second", DatabaseField.TELEGRAM_ID, 10L, () -> true)).isEqualTo(SocialLinkRepository.Result.REJECTED);
+    assertThat(links.bind("first", DatabaseField.DISCORD_ID, 30L, () -> true)).isEqualTo(SocialLinkRepository.Result.ADDED);
+    final var current = this.dao.queryForId("first");
+    assertThat(current.getTelegramID()).isEqualTo(10L);
+    assertThat(current.getDiscordID()).isEqualTo(30L);
+    assertThat(current.isTotpEnabled()).isTrue();
+    assertThat(current.isNotifyEnabled()).isFalse();
+    assertThat(this.dao.countOf()).isOne();
+    current.setBlocked(true);
+    this.dao.update(current);
+    assertThat(links.bind("first", DatabaseField.VK_ID, 40L, () -> true)).isEqualTo(SocialLinkRepository.Result.REJECTED);
+  }
+
   @ParameterizedTest
   @EnumSource(DatabaseField.class)
   void unlink_preserves_other_links_and_security_settings_after_reopening_the_connection(DatabaseField provider) throws Exception {
     SocialPlayer player = linkedPlayer();
     this.dao.create(player);
     assertThat(this.repository.unlink(player, provider, false)).isEqualTo(SocialUnlinkRepository.Result.ONE_UNLINKED);
-    try (TestConnectionSource reopened = connectionSource()) {
+    try (TestConnectionSource reopened = TestConnectionSource.open()) {
       Dao<SocialPlayer, String> reopenedDao = DaoManager.createDao(reopened, SocialPlayer.class);
       SocialPlayer actual = reopenedDao.queryForId(player.getLowercaseNickname());
       assertThat(provider.getIdFor(actual)).isNull();
@@ -184,7 +210,7 @@ class SocialUnlinkPostgresTest {
   }
 
   private SocialUnlinkRepository.Result compete(CountDownLatch ready, CountDownLatch start) throws Exception {
-    try (TestConnectionSource separate = connectionSource()) {
+    try (TestConnectionSource separate = TestConnectionSource.open()) {
       Dao<SocialPlayer, String> separateDao = DaoManager.createDao(separate, SocialPlayer.class);
       SocialPlayer snapshot = separateDao.queryForId("unlink_test");
       ready.countDown();
@@ -198,19 +224,6 @@ class SocialUnlinkPostgresTest {
     update.where().eq(SocialPlayer.LOWERCASE_NICKNAME_FIELD, "unlink_test");
     update.updateColumnValue(field, value);
     assertThat(update.update()).isEqualTo(1);
-  }
-
-  private static TestConnectionSource connectionSource() throws SQLException {
-    String url = System.getenv("ISLANDIA_SOCIAL_TEST_JDBC_URL");
-    String user = System.getenv().getOrDefault("ISLANDIA_SOCIAL_TEST_JDBC_USER", "social_test");
-    String password = System.getenv().getOrDefault("ISLANDIA_SOCIAL_TEST_JDBC_PASSWORD", "");
-    Connection connection = DriverManager.getConnection(url, user, password);
-    try {
-      return new TestConnectionSource(url, connection);
-    } catch (SQLException exception) {
-      connection.close();
-      throw exception;
-    }
   }
 
   private static SocialPlayer linkedPlayer() {

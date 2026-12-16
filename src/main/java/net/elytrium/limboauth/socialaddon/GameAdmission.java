@@ -40,6 +40,7 @@ import net.elytrium.limboauth.event.PostEvent;
 import net.elytrium.limboauth.event.PostRegisterEvent;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.event.ClickEvent;
+import net.kyori.adventure.text.format.NamedTextColor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -123,6 +124,7 @@ public final class GameAdmission {
       if (attempt != null && attempt.approved && player.isActive() && this.attempts.remove(player, attempt)) {
         try {
           if ("done".equals(attempt.request("finish"))) {
+            this.identity.linkCache().admit(player, attempt.linkAllowed, attempt.discordLinkEnabled);
             return;
           }
         } catch (RuntimeException failure) {
@@ -136,6 +138,7 @@ public final class GameAdmission {
 
   @Subscribe
   public void left(DisconnectEvent event) {
+    this.identity.linkCache().disconnect(event.getPlayer());
     var attempt = this.attempts.get(event.getPlayer());
     if (attempt != null) {
       attempt.abandon();
@@ -153,6 +156,8 @@ public final class GameAdmission {
     private final String ip;
     private volatile boolean passwordChecked;
     private volatile boolean approved;
+    private volatile boolean linkAllowed;
+    private volatile boolean discordLinkEnabled;
     private volatile String token;
 
     private Attempt(Player player) {
@@ -192,6 +197,8 @@ public final class GameAdmission {
           String state = result.get("state").getAsString();
           if ("approved".equals(state) || "pending".equals(state)) {
             this.token = result.get("attempt").getAsString();
+            this.linkAllowed = fresh && result.has("linkAllowed") && result.get("linkAllowed").getAsBoolean();
+            this.discordLinkEnabled = result.has("discordLinkEnabled") && result.get("discordLinkEnabled").getAsBoolean();
           }
           if (!this.active()) {
             this.abandon();
@@ -245,8 +252,8 @@ public final class GameAdmission {
     public void onSpawn(Limbo server, LimboPlayer waiting) {
       if (this.active()) {
         waiting.disableFalling();
-        this.player.sendMessage(Component.text("Подтвердите вход в почте или привязанном мессенджере. Запрос действует 5 минут."));
-        this.player.sendMessage(Component.text("Отправить повторно через минуту")
+        this.player.sendMessage(Component.text("Подтвердите вход в почте или привязанном мессенджере. Запрос действует 5 минут.", NamedTextColor.RED));
+        this.player.sendMessage(Component.text("Отправить повторно через минуту", NamedTextColor.RED)
             .clickEvent(ClickEvent.openUrl(GameAdmission.this.identity.accountUrl() + "#resend=" + this.token + "&ip=" + this.ip)));
         GameAdmission.this.worker.execute(() -> this.poll(waiting));
       }

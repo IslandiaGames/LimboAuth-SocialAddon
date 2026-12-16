@@ -76,7 +76,7 @@ public final class SocialLinkListener {
       this.pending.remove(player, invitation);
       return;
     }
-    if (!this.menu.isAnnouncementAvailable() || !this.pending.remove(player, invitation)) {
+    if (!this.menu.ready(player) || !this.menu.isAnnouncementAvailable() || !this.pending.remove(player, invitation)) {
       return;
     }
     try {
