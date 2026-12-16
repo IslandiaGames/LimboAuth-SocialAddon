@@ -25,6 +25,7 @@ import java.sql.SQLException;
 import java.util.EnumSet;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -32,6 +33,8 @@ import java.util.function.LongSupplier;
 import net.elytrium.limboauth.socialaddon.SocialLinkMenu;
 import net.elytrium.limboauth.socialaddon.model.SocialPlayer;
 import net.elytrium.limboauth.thirdparty.com.j256.ormlite.dao.Dao;
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.format.NamedTextColor;
 import org.slf4j.Logger;
 
 /** Shows account links only after authentication and the first real server connection. */
@@ -54,16 +57,27 @@ public final class SocialLinkListener {
   }
 
   @Subscribe
-  public void onServerConnected(ServerPostConnectEvent event) {
-    Player player = event.getPlayer();
-    if (this.stopped || event.getPreviousServer() != null || !player.isActive()) {
+  public void onServerConnected(final ServerPostConnectEvent event) {
+    if (event.getPreviousServer() == null) {
+      this.queue(event.getPlayer(), Optional.empty());
+    }
+  }
+
+  public void request(final Player player, final String alias) {
+    if (!this.menu.ready(player)) {
+      player.sendMessage(Component.text("Завершите вход на сервер и повторите команду.", NamedTextColor.YELLOW));
       return;
     }
-    Invitation invitation = new Invitation(this.clock.getAsLong() + CONTACT_WAIT_NANOS);
-    if (this.greeted.putIfAbsent(player, invitation) != null) {
+    this.queue(player, Optional.of(alias));
+  }
+
+  private synchronized void queue(final Player player, final Optional<String> alias) {
+    if (this.stopped || !player.isActive() || (alias.isEmpty() && this.greeted.containsKey(player))) {
       return;
     }
-    // The scheduled retry owns database reads so a slow invitation lookup cannot delay connection events.
+    // A command supersedes any pending greeting or earlier command. Only the scheduled worker reads the database.
+    final var invitation = new Invitation(this.clock.getAsLong() + CONTACT_WAIT_NANOS, alias);
+    this.greeted.put(player, invitation);
     this.pending.put(player, invitation);
   }
 
@@ -76,7 +90,10 @@ public final class SocialLinkListener {
       this.pending.remove(player, invitation);
       return;
     }
-    if (!this.menu.ready(player) || !this.menu.isAnnouncementAvailable() || !this.pending.remove(player, invitation)) {
+    if (invitation.alias.isEmpty() && (!this.menu.ready(player) || !this.menu.isAnnouncementAvailable())) {
+      return;
+    }
+    if (!this.pending.remove(player, invitation)) {
       return;
     }
     try {
@@ -89,11 +106,19 @@ public final class SocialLinkListener {
           }
         }
       }
-      if (this.isCurrent(player, invitation)) {
+      if (!this.isCurrent(player, invitation)) {
+        return;
+      }
+      if (invitation.alias.isPresent()) {
+        player.sendMessage(this.menu.usage(player, invitation.alias.get(), linkedServices));
+      } else {
         this.menu.announcement(player, linkedServices).ifPresent(player::sendMessage);
       }
     } catch (SQLException error) {
       this.logger.warn("Could not read social links for the account invitation", error);
+      if (invitation.alias.isPresent() && this.isCurrent(player, invitation)) {
+        player.sendMessage(Component.text("Не удалось проверить привязки. Повторите команду позже.", NamedTextColor.RED));
+      }
     }
   }
 
@@ -104,12 +129,12 @@ public final class SocialLinkListener {
   }
 
   @Subscribe
-  public void onDisconnect(DisconnectEvent event) {
+  public synchronized void onDisconnect(DisconnectEvent event) {
     this.greeted.remove(event.getPlayer());
     this.pending.remove(event.getPlayer());
   }
 
-  public void stop() {
+  public synchronized void stop() {
     this.stopped = true;
     this.pending.clear();
     this.greeted.clear();
@@ -118,9 +143,11 @@ public final class SocialLinkListener {
   private static final class Invitation {
 
     private final long deadline;
+    private final Optional<String> alias;
 
-    private Invitation(long deadline) {
+    private Invitation(final long deadline, final Optional<String> alias) {
       this.deadline = deadline;
+      this.alias = alias;
     }
   }
 }

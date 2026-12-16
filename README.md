@@ -1,7 +1,7 @@
 # Islandia SocialAddon
 
 Fork of Elytrium LimboAuth SocialAddon, based on commit
-`1bd5d1a332f4ffc42bc1c84299e4c00cbab7093d`. Version: `1.0.11-islandia.14`.
+`1bd5d1a332f4ffc42bc1c84299e4c00cbab7093d`. Version: `1.0.11-islandia.15`.
 
 ## Build and verification
 
@@ -33,14 +33,20 @@ not suppress it. All clients use the same palette. Telegram is aqua (`&b`),
 Discord is blue (`&9`), and VK is dark aqua (`&3`). The commands `/addtg`,
 `/addds` and `/addvk` display the corresponding provider. Use `/addsocial` for all.
 
-With shared identity the proxy waits for an approved and consumed login. A fresh
-password and any required second factor permit in-game linking for five minutes.
-Discord can also start from a cached or trusted login when Staff can send a
-single-use confirmation to an existing email or Telegram account. Confirm the
-account pair there before approving it in Minecraft. A second factor verified
-during this login needs no further email or Telegram confirmation. Other
-providers keep their existing requirements. Personal links expire with that window. Reissuing a provider link or disconnecting cancels
-the previous request. Keep the addresses private.
+With shared identity the proxy waits for an approved and consumed login.
+Each invitation has five minutes from issuance, including all confirmations.
+Use `/addsocial` or a provider command at any time to request fresh links.
+Reissuing a provider link cancels the previous request for that provider.
+Disconnecting cancels all requests. Keep the addresses private.
+
+A fresh password and any required second factor permit direct linking.
+Cached or trusted logins can confirm the account pair through an existing
+email address or Telegram account after OAuth or bot consent. Adding Telegram
+itself requires email for this step. The website asks for an explicit decision
+without opening a web session. The final action always belongs to the original
+Minecraft connection. A second factor verified at login is never requested again
+for this flow. If no eligible proof is available, `/addsocial reauth` clears
+automatic login so the player can reconnect with a password.
 
 - Telegram receives a `start` token when the user starts the bot. VK receives a
   `ref` value when the user begins or continues the private conversation. Both
@@ -52,13 +58,13 @@ the previous request. Keep the addresses private.
   Only if Discord omits the optional URI list, a verified registration can be
   declared with `main.discord.oauth-redirect-ready`. It defaults to false. When
   the callback is missing, discovery fails, or required roles are configured,
-  the original Discord profile link and private command remain available.
+  the game menu marks the service unavailable.
 - The original player connection receives the external identity, a confirmation
   button and a decline button. Only this connection can finish. Each step has a
   distinct single-use credential. Sites and bots never receive the game button
   token. A security-operation lease serializes conflicting website changes.
   The proxy rejects account swaps and sends the account menu after binding.
-- For the website fallback, send `!account link <nickname>` in a private chat.
+- For independent website linking, send `!account link <nickname>` in a private chat.
   A signed-in player checks the account shown before confirming the invitation.
   Standalone deployments retain the original in-game code challenge.
 
@@ -193,7 +199,7 @@ The existing mock tests do not establish an end-to-end login latency improvement
 
 Build the fork with the pinned wrapper using JDK 21:
 `bash gradlew test check shadowJar`. Copy
-`build/libs/LimboAuth-SocialAddon-1.0.11-islandia.14.jar` into the disposable Velocity
+`build/libs/LimboAuth-SocialAddon-1.0.11-islandia.15.jar` into the disposable Velocity
 template's `plugins` directory, together with the matching SocialAddon config.
 The selector checks the actual plugin ID/version before removing previous copies.
 Changing source/version files alone does not update the deployed plugin. A

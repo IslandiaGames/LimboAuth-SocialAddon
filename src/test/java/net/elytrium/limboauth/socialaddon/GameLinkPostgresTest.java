@@ -18,6 +18,7 @@
 package net.elytrium.limboauth.socialaddon;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -53,6 +54,7 @@ import net.elytrium.limboauth.thirdparty.com.j256.ormlite.dao.Dao;
 import net.elytrium.limboauth.thirdparty.com.j256.ormlite.dao.DaoManager;
 import net.elytrium.limboauth.thirdparty.com.j256.ormlite.table.TableUtils;
 import net.kyori.adventure.text.Component;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -77,12 +79,21 @@ class GameLinkPostgresTest {
   @ParameterizedTest
   @EnumSource(Reservation.class)
   void discord_requires_both_consents_and_releases_the_exact_reservation_even_on_disconnect(final Reservation reservation) throws Exception {
+    this.exercise(DatabaseField.DISCORD_ID, reservation);
+  }
+
+  @Test
+  void trusted_vk_requires_existing_channel_approval_and_the_next_link_uses_the_updated_version() throws Exception {
+    this.exercise(DatabaseField.VK_ID, Reservation.SEPARATE_APPROVAL);
+  }
+
+  private void exercise(final DatabaseField field, final Reservation reservation) throws Exception {
     final var settings = Settings.IMP.MAIN;
     Settings.IMP.MAIN = new Settings.MAIN();
     try (var source = TestConnectionSource.open()) {
       TableUtils.createTable(source, SocialPlayer.class);
       try {
-        this.exercise(DaoManager.createDao(source, SocialPlayer.class), reservation);
+        this.exercise(DaoManager.createDao(source, SocialPlayer.class), field, reservation);
       } finally {
         TableUtils.dropTable(source, SocialPlayer.class, false);
       }
@@ -92,7 +103,7 @@ class GameLinkPostgresTest {
   }
 
   @SuppressWarnings("unchecked")
-  private void exercise(final Dao<SocialPlayer, String> socials, final Reservation reservation) throws Exception {
+  private void exercise(final Dao<SocialPlayer, String> socials, final DatabaseField field, final Reservation reservation) throws Exception {
     final var addon = mock(Addon.class);
     final var manager = mock(SocialManager.class);
     final var discord = mock(DiscordSocial.class);
@@ -113,7 +124,7 @@ class GameLinkPostgresTest {
     final var calls = new ConcurrentHashMap<String, JsonObject>();
     final UUID operation = UUID.randomUUID();
     final var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 4);
-    server.createContext("/internal/identity/channel-chang", exchange -> {
+    server.createContext("/internal/identity/", exchange -> {
       try (exchange) {
         final String path = exchange.getRequestURI().getPath();
         final var body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
@@ -121,7 +132,7 @@ class GameLinkPostgresTest {
         if (reservation == Reservation.DISCONNECTED) {
           when(owner.isActive()).thenReturn(false);
         }
-        final String result = reservation == Reservation.MISSING ? "{}" : JSON.toJson(Map.of("operation", operation));
+        final String result = reservation == Reservation.MISSING ? "{}" : JSON.toJson(Map.of("operation", operation, "credentialVersion", 8L));
         final byte[] bytes = result.getBytes(StandardCharsets.UTF_8);
         exchange.sendResponseHeaders(200, bytes.length);
         exchange.getResponseBody().write(bytes);
@@ -133,6 +144,10 @@ class GameLinkPostgresTest {
         "https://islandia.test/account/", new InetSocketAddress("127.0.0.1", 0))) {
       final boolean approval = reservation == Reservation.SEPARATE_APPROVAL;
       bridge.linkCache().admit(owner, !approval, true, approval ? OptionalLong.of(7L) : OptionalLong.empty());
+      if (field == DatabaseField.VK_ID) {
+        checkVkApproval(bridge, socials, manager, owner, calls);
+        return;
+      }
       final String token = bridge.linkCache().issue(owner, DatabaseField.DISCORD_ID).orElseThrow();
       final var preview = post(bridge, "discord/link-preview", Map.of("token", token));
       assertThat(preview.statusCode()).isEqualTo(200);
@@ -187,6 +202,45 @@ class GameLinkPostgresTest {
     } finally {
       server.stop(0);
     }
+  }
+
+  private static void checkVkApproval(final GameIdentity bridge, final Dao<SocialPlayer, String> socials, final SocialManager manager,
+                                      final Player owner, final Map<String, JsonObject> calls) throws Exception {
+    final var existing = new SocialPlayer("fixture");
+    existing.setTelegramID(321L);
+    socials.create(existing);
+    final var cache = bridge.linkCache();
+    final String link = cache.issue(owner, DatabaseField.VK_ID).orElseThrow();
+    final var bot = cache.reserve(link, new SocialLinkCache.Contact(DatabaseField.VK_ID, 987L, ""));
+    assertThat(bridge.gameLinks().decideBot("VK_ID", 987L, "link_yes:" + bot.token())).isTrue();
+    final var send = "/internal/identity/bot-link-approval";
+    await().atMost(Duration.ofSeconds(5)).until(() -> calls.containsKey(send));
+    final var ticket = calls.get(send).get("token").getAsString();
+    assertThat(ticket).isNotIn(bot.token(), link);
+    final var preview = post(bridge, "channel-approval-preview", Map.of("token", ticket));
+    final var expected = Map.of("gameId", owner.getUniqueId(), "nickname", "Fixture", "service", "VK_ID", "username", "ID 987", "approvalVersion", 7L);
+    assertThat(JSON.fromJson(preview.body(), JsonObject.class)).isEqualTo(JSON.toJsonTree(expected));
+    when(manager.sendTelegram(321L, "Confirm VK")).thenReturn(true);
+    final var message = Map.of("id", owner.getUniqueId(), "nickname", "Fixture", "token", ticket, "message", "Confirm VK");
+    assertThat(post(bridge, "channel-approval-telegram", message).body()).isEqualTo("true");
+    verify(manager).sendTelegram(321L, "Confirm VK");
+    assertThat(post(bridge, "channel-approve", Map.of("token", ticket, "approvalVersion", 6L)).statusCode()).isEqualTo(422);
+    verify(owner, never()).sendMessage(any(Component.class));
+    final var approval = Map.of("token", ticket, "approvalVersion", 7L);
+    assertThat(post(bridge, "channel-approve", approval).statusCode()).isEqualTo(200);
+    assertThat(post(bridge, "channel-approve", approval).statusCode()).isEqualTo(422);
+    assertThat(socials.queryForId("fixture").getVkID()).isNull();
+    final var prompt = ArgumentCaptor.forClass(Component.class);
+    verify(owner).sendMessage(prompt.capture());
+    final var confirm = prompt.getValue().children().stream().map(Component::clickEvent).filter(Objects::nonNull).findFirst().orElseThrow();
+    bridge.decideLink(owner, confirm.value().split(" ")[2], true);
+    verify(owner, timeout(5000).times(2)).sendMessage(any(Component.class));
+    final var change = Map.of("id", owner.getUniqueId(), "field", "VK_ID", "approvalVersion", 7L);
+    assertThat(calls.get("/internal/identity/channel-changing")).isEqualTo(JSON.toJsonTree(change));
+    assertThat(socials.queryForId("fixture").getVkID()).isEqualTo(987L);
+    assertThat(socials.queryForId("fixture").getTelegramID()).isEqualTo(321L);
+    final var next = cache.issue(owner, DatabaseField.DISCORD_ID).orElseThrow();
+    assertThat(cache.previewDiscord(next).approvalVersion()).hasValue(8L);
   }
 
   private static void checkTelegramDelivery(final GameIdentity bridge, final Dao<SocialPlayer, String> socials, final SocialManager manager,

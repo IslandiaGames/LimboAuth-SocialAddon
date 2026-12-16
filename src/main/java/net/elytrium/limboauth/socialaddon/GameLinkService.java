@@ -22,8 +22,10 @@ import java.sql.SQLException;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.function.Function;
 import net.elytrium.limboauth.socialaddon.model.SocialPlayer.DatabaseField;
 import net.elytrium.limboauth.socialaddon.social.AbstractSocial.ButtonItem;
 import net.elytrium.limboauth.socialaddon.social.AbstractSocial.ButtonVisibility;
@@ -46,23 +48,29 @@ final class GameLinkService {
   private final SocialManager messages;
   private final Executor executor;
   private final Commit commit;
+  private final Function<String, CompletionStage<Boolean>> sendApproval;
 
   interface Commit {
     void bind(SocialLinkCache.Request request) throws SQLException;
   }
 
   GameLinkService(final SocialLinkCache cache, final String accountUrl, final String command, final SocialManager messages,
-                  final Executor executor, final Commit commit) {
+                  final Executor executor, final Commit commit, final Function<String, CompletionStage<Boolean>> sendApproval) {
     this.cache = cache;
     this.accountUrl = accountUrl;
     this.command = command;
     this.messages = messages;
     this.executor = executor;
     this.commit = commit;
+    this.sendApproval = sendApproval;
   }
 
   boolean admitted(final Player player) {
     return this.cache.admitted(player);
+  }
+
+  boolean requiresLogin(final Player player) {
+    return this.cache.requiresLogin(player);
   }
 
   Optional<String> issue(final Player player, final DatabaseField provider, final String contact) {
@@ -111,19 +119,55 @@ final class GameLinkService {
     try {
       final String token = button.substring(approve ? APPROVE.length() : DECLINE.length());
       final var request = this.cache.decideBot(token, DatabaseField.valueOf(field), id, approve);
-      if (approve) {
+      if (!approve) {
+        this.messages.broadcastMessage(field, id, "Привязка отменена.");
+      } else if (request.session().approvalVersion().isPresent()) {
+        this.requestApproval(request);
+      } else {
         this.askPlayer(request);
+        this.messages.broadcastMessage(field, id, "Завершите привязку в Minecraft.");
       }
-      this.messages.broadcastMessage(field, id, approve ? "Завершите привязку в Minecraft." : "Привязка отменена.");
     } catch (IllegalArgumentException rejected) {
       this.messages.broadcastMessage(field, id, EXPIRED);
     }
     return true;
   }
 
+  private void requestApproval(final SocialLinkCache.Request request) {
+    // Only an existing account channel receives this credential. The new contact sees a status message.
+    try {
+      this.sendApproval.apply(request.token()).whenComplete((sent, failure) ->
+          this.deliveryResult(request, failure == null && Boolean.TRUE.equals(sent)));
+    } catch (RuntimeException failure) {
+      this.deliveryResult(request, false);
+    }
+  }
+
+  private void deliveryResult(final SocialLinkCache.Request request, final boolean sent) {
+    if (!this.cache.current(request)) {
+      return;
+    }
+    final var contact = request.contact();
+    if (!sent) {
+      this.cache.cancelApproval(request.token());
+      LOGGER.warn("Game link approval delivery failed service={}", contact.field());
+    }
+    final String destination = contact.field() == DatabaseField.TELEGRAM_ID ? "почту" : "почту или Telegram";
+    final String message = sent
+        ? "Проверьте привязанную " + destination + ". Подтвердите выбор по ссылке, затем завершите привязку в Minecraft."
+        : "Не удалось отправить подтверждение. Через минуту запросите новую ссылку командой /addsocial в игре.";
+    this.messages.broadcastMessage(contact.field().name(), contact.id(), message);
+  }
+
+  String approveBot(final String token, final long version) {
+    final var request = this.cache.approve(token, version);
+    this.askPlayer(request);
+    return request.session().player().getUsername();
+  }
+
   private void askPlayer(final SocialLinkCache.Request request) {
     final var player = request.session().player();
-    if (!this.cache.current(request.session())) {
+    if (!this.cache.current(request)) {
       throw new IllegalArgumentException("Stale player connection");
     }
     player.sendMessage(Component.text("Привязать ", NamedTextColor.GRAY)
@@ -139,7 +183,7 @@ final class GameLinkService {
 
   void decideGame(final Player player, final String token, final boolean approve) {
     try {
-      final var request = this.cache.decideGame(token, player);
+      final var request = this.cache.decideGame(token, player, approve);
       if (!approve) {
         player.sendMessage(Component.text("Привязка отменена.", NamedTextColor.YELLOW));
         this.messages.broadcastMessage(request.contact().field().name(), request.contact().id(), "Привязка отменена в игре.");
@@ -154,7 +198,10 @@ final class GameLinkService {
   private void complete(final SocialLinkCache.Request request) {
     final var player = request.session().player();
     try {
-      if (!this.cache.current(request.session())) {
+      if (!this.cache.current(request)) {
+        if (this.cache.admitted(player)) {
+          player.sendMessage(Component.text(EXPIRED, NamedTextColor.RED));
+        }
         return;
       }
       this.commit.bind(request);

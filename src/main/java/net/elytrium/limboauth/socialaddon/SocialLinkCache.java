@@ -18,6 +18,7 @@
 package net.elytrium.limboauth.socialaddon;
 
 import com.velocitypowered.api.proxy.Player;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.OptionalLong;
@@ -27,7 +28,9 @@ import net.elytrium.limboauth.socialaddon.model.SocialPlayer.DatabaseField;
 /** Transitions are atomic. A different player connection never inherits a credential, even with the same UUID. */
 interface SocialLinkCache {
 
-  record Session(Player player, UUID id, Instant expires, boolean discordEnabled, OptionalLong approvalVersion) { }
+  Duration LIFETIME = Duration.ofMinutes(5);
+
+  record Session(Player player, UUID id, boolean linkAllowed, boolean discordEnabled, OptionalLong approvalVersion) { }
 
   record Contact(DatabaseField field, long id, String username) {
 
@@ -37,17 +40,21 @@ interface SocialLinkCache {
       }
     }
 
+    String account() {
+      return this.username.isEmpty() ? "ID " + this.id : "@" + this.username + " (ID " + this.id + ")";
+    }
+
     String display() {
       final String name = switch (this.field) {
         case TELEGRAM_ID -> "Telegram";
         case DISCORD_ID -> "Discord";
         case VK_ID -> "VK";
       };
-      return name + " " + (this.username.isEmpty() ? "" : "@" + this.username + " ") + "(ID " + this.id + ")";
+      return name + " " + this.account();
     }
   }
 
-  record Request(Session session, Contact contact, String token) { }
+  record Request(Session session, Contact contact, String token, Instant expires) { }
 
   Optional<String> offerWeb(String nick, Contact contact);
 
@@ -56,6 +63,12 @@ interface SocialLinkCache {
   void admit(Player player, boolean allowed, boolean discordEnabled, OptionalLong approvalVersion);
 
   boolean admitted(Player player);
+
+  boolean requiresLogin(Player player);
+
+  boolean beginReauth(Player player);
+
+  void retryReauth(Player player);
 
   Optional<String> issue(Player player, DatabaseField field);
 
@@ -69,9 +82,23 @@ interface SocialLinkCache {
 
   Request decideBot(String token, DatabaseField field, long id, boolean approve);
 
-  Request decideGame(String token, Player player);
+  Request previewApproval(String token);
+
+  Request approve(String token, long version);
+
+  void cancelApproval(String token);
+
+  default Request decideGame(String token, Player player) {
+    return this.decideGame(token, player, true);
+  }
+
+  Request decideGame(String token, Player player, boolean approve);
 
   boolean current(Session session);
+
+  boolean current(Request request);
+
+  void advanceVersion(Session session, long version);
 
   void restrict(UUID id);
 

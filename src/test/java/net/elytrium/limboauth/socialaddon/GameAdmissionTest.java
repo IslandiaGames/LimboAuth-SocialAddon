@@ -210,7 +210,7 @@ class GameAdmissionTest {
   }
 
   @Test
-  void trusted_login_offers_only_discord_with_separate_approval_after_finish() throws Exception {
+  void trusted_login_offers_all_services_with_separate_approval_only_after_finish() throws Exception {
     this.trusted = true;
     this.approvalVersion = OptionalLong.of(7L);
     this.poll.set("approved");
@@ -224,12 +224,14 @@ class GameAdmissionTest {
     this.gate.entered(new ServerPostConnectEvent(this.player, null));
     final var token = cache.issue(this.player, SocialPlayer.DatabaseField.DISCORD_ID).orElseThrow();
     assertThat(cache.previewDiscord(token).approvalVersion()).isEqualTo(this.approvalVersion);
-    assertThat(cache.issue(this.player, SocialPlayer.DatabaseField.TELEGRAM_ID)).isEmpty();
-    assertThat(cache.issue(this.player, SocialPlayer.DatabaseField.VK_ID)).isEmpty();
+    assertThat(cache.issue(this.player, SocialPlayer.DatabaseField.TELEGRAM_ID)).isPresent();
+    assertThat(cache.issue(this.player, SocialPlayer.DatabaseField.VK_ID)).isPresent();
+    this.identity.resetAutoLogin(this.player);
+    verify(this.auth, never()).removePlayerFromCache("PlayerOne");
   }
 
   @Test
-  void consumed_cached_login_keeps_only_the_site_fallback() throws Exception {
+  void cached_login_without_an_existing_channel_can_request_a_password_on_reconnect() throws Exception {
     this.trusted = true;
     this.poll.set("approved");
     this.gate.queue(this.login);
@@ -241,6 +243,11 @@ class GameAdmissionTest {
     assertThat(this.identity.linkCache().admitted(this.player)).isTrue();
     assertThat(this.identity.linkCache().issue(this.player, SocialPlayer.DatabaseField.DISCORD_ID)).isEmpty();
     assertThat(this.identity.linkCache().issue(this.player, SocialPlayer.DatabaseField.VK_ID)).isEmpty();
+    this.identity.resetAutoLogin(this.player);
+    this.identity.resetAutoLogin(this.player);
+    await().untilAsserted(() -> verify(this.auth).removePlayerFromCache("PlayerOne"));
+    assertThat(this.calls).containsOnlyOnce("link-reauth");
+    verify(this.player, never()).disconnect(any(Component.class));
     final var disconnect = mock(DisconnectEvent.class);
     when(disconnect.getPlayer()).thenReturn(this.player);
     this.gate.left(disconnect);
@@ -339,6 +346,9 @@ class GameAdmissionTest {
         response.addProperty("linkAllowed", fresh && this.approvalVersion.isEmpty());
         this.approvalVersion.ifPresent(version -> response.addProperty("discordApprovalVersion", version));
         response.addProperty("discordLinkEnabled", true);
+      } else if ("link-reauth".equals(action)) {
+        assertThat(body.get("id").getAsString()).isEqualTo(this.player.getUniqueId().toString());
+        assertThat(body.get("ip").getAsString()).isEqualTo("192.0.2.8");
       } else if ("poll".equals(action)) {
         this.pollReceived.complete(null);
         if (this.holdPoll) {

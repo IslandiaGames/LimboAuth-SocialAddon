@@ -46,7 +46,9 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -113,7 +115,7 @@ public final class GameIdentity implements AutoCloseable {
     var manager = addon.getSocialManager();
     this.linkRepository = new SocialLinkRepository(socials);
     final String command = Settings.IMP.MAIN == null ? new Settings.MAIN().LINKAGE_MAIN_CMD : Settings.IMP.MAIN.LINKAGE_MAIN_CMD;
-    this.gameLinks = new GameLinkService(this.linkCache, accountUrl, command, manager, this.requests, this::bindGame);
+    this.gameLinks = new GameLinkService(this.linkCache, accountUrl, command, manager, this.requests, this::bindGame, this::sendApproval);
     if (manager != null && manager.discord().isEnabled()) {
       manager.discord().configureCallback(URI.create(accountUrl).resolve("/api/identity/discord-callback").toString());
     }
@@ -167,6 +169,43 @@ public final class GameIdentity implements AutoCloseable {
     this.gameLinks.decideGame(player, token, approve);
   }
 
+  public void resetAutoLogin(final Player player) {
+    if (!this.linkCache.beginReauth(player)) {
+      return;
+    }
+    final String ip = player.getRemoteAddress().getAddress().getHostAddress();
+    try {
+      this.requests.execute(() -> this.resetAutoLogin(player, ip));
+    } catch (RejectedExecutionException busy) {
+      this.retryReauth(player, busy);
+    }
+  }
+
+  private void resetAutoLogin(final Player player, final String ip) {
+    if (!this.linkCache.requiresLogin(player)) {
+      return;
+    }
+    try {
+      // Clearing only the local password cache would still skip the second factor on a trusted game IP.
+      this.post("link-reauth", Map.of("id", player.getUniqueId(), "ip", ip));
+      if (!this.linkCache.requiresLogin(player)) {
+        return;
+      }
+      this.auth.removePlayerFromCache(player.getUsername());
+      player.sendMessage(Component.text("Автовход сброшен. Перезайдите на сервер с паролем и введите /addsocial.", NamedTextColor.YELLOW));
+    } catch (RuntimeException failure) {
+      this.retryReauth(player, failure);
+    }
+  }
+
+  private void retryReauth(final Player player, final RuntimeException failure) {
+    LOGGER.warn("Game link reauthentication failed reason={}", failure.getClass().getSimpleName());
+    if (this.linkCache.requiresLogin(player)) {
+      this.linkCache.retryReauth(player);
+      player.sendMessage(Component.text("Не удалось сбросить автовход. Попробуйте ещё раз.", NamedTextColor.RED));
+    }
+  }
+
   int port() {
     return this.server.getAddress().getPort();
   }
@@ -206,6 +245,16 @@ public final class GameIdentity implements AutoCloseable {
   }
 
   private Object execute(String path, JsonObject body) throws SQLException {
+    if ("/v1/channel-approval-preview".equals(path)) {
+      final var request = this.linkCache.previewApproval(DiscordSnapshot.string(body.get("token")));
+      final var session = request.session();
+      return Map.of("gameId", session.id(), "nickname", session.player().getUsername(), "service", request.contact().field().name(),
+          "username", request.contact().account(), "approvalVersion", session.approvalVersion().orElseThrow());
+    }
+    if ("/v1/channel-approve".equals(path)) {
+      final String token = DiscordSnapshot.string(body.get("token"));
+      return Map.of("nickname", this.gameLinks.approveBot(token, version(body, "approvalVersion")));
+    }
     if ("/v1/discord/link-preview".equals(path)) {
       final var session = this.linkCache.previewDiscord(DiscordSnapshot.string(body.get("token")));
       final String nickname = session.player().getUsername();
@@ -219,7 +268,7 @@ public final class GameIdentity implements AutoCloseable {
       final String token = DiscordSnapshot.string(body.get("token"));
       final String id = DiscordSnapshot.id(body.get("discordId"));
       final String username = DiscordSnapshot.string(body.get("username"));
-      final var approved = body.has("approvalVersion") ? OptionalLong.of(body.get("approvalVersion").getAsLong()) : OptionalLong.empty();
+      final var approved = body.has("approvalVersion") ? OptionalLong.of(version(body, "approvalVersion")) : OptionalLong.empty();
       return Map.of("nickname", this.gameLinks.discord(token, id, username, approved));
     }
     if ("/v1/discord/roles".equals(path) || "/v1/discord/voice-channels".equals(path)) {
@@ -299,8 +348,18 @@ public final class GameIdentity implements AutoCloseable {
       throw new IllegalArgumentException();
     }
     switch (path) {
-      case "/v1/discord/link-telegram" -> {
-        final var session = this.linkCache.previewDiscord(DiscordSnapshot.string(body.get("token")));
+      case "/v1/discord/link-telegram", "/v1/channel-approval-telegram" -> {
+        final String token = DiscordSnapshot.string(body.get("token"));
+        final SocialLinkCache.Session session;
+        if ("/v1/channel-approval-telegram".equals(path)) {
+          final var request = this.linkCache.previewApproval(token);
+          if (request.contact().field() != DatabaseField.VK_ID) {
+            throw new IllegalArgumentException("Telegram cannot confirm its own binding");
+          }
+          session = request.session();
+        } else {
+          session = this.linkCache.previewDiscord(token);
+        }
         if (!session.id().toString().equalsIgnoreCase(player.getUuid()) || session.approvalVersion().isEmpty()) {
           throw new IllegalArgumentException("Unexpected Telegram confirmation");
         }
@@ -421,7 +480,7 @@ public final class GameIdentity implements AutoCloseable {
       throw new IllegalArgumentException("Account changed");
     }
     final var contact = request.contact();
-    if (!this.linkRepository.available(nick, contact.field(), contact.id()) || !this.linkCache.current(session)) {
+    if (!this.linkRepository.available(nick, contact.field(), contact.id()) || !this.linkCache.current(request)) {
       throw new IllegalArgumentException("Social binding unavailable");
     }
     final long started = System.nanoTime();
@@ -441,9 +500,13 @@ public final class GameIdentity implements AutoCloseable {
     final SocialLinkRepository.Result result;
     try {
       result = this.linkRepository.bind(nick, contact.field(), contact.id(),
-          () -> this.linkCache.current(session) && System.nanoTime() - started < LINK_BUDGET_NANOS);
+          () -> this.linkCache.current(request) && System.nanoTime() - started < LINK_BUDGET_NANOS);
     } finally {
       this.channelChanged(session.id(), contact.field(), operation);
+      // The reservation advances the account version even if the write is cancelled.
+      if (session.approvalVersion().isPresent() && lease.has("credentialVersion")) {
+        this.linkCache.advanceVersion(session, version(lease, "credentialVersion"));
+      }
     }
     this.linked(nick, contact, result);
     this.refreshDiscord();
@@ -528,11 +591,30 @@ public final class GameIdentity implements AutoCloseable {
     }
   }
 
-  JsonObject post(String action, Object payload) {
-    HttpRequest request = HttpRequest.newBuilder(this.service.resolve("/internal/identity/" + action))
+  private static long version(final JsonObject body, final String field) {
+    final var value = body.get(field);
+    if (value == null || !value.isJsonPrimitive() || !value.getAsJsonPrimitive().isNumber()
+        || !value.getAsString().matches("0|[1-9][0-9]{0,18}")) {
+      throw new IllegalArgumentException("Invalid account version");
+    }
+    return Long.parseLong(value.getAsString());
+  }
+
+  private CompletionStage<Boolean> sendApproval(final String token) {
+    // Staff calls back into the bridge to verify the pending account pair. Keep the request workers free.
+    final var request = this.request("bot-link-approval", Map.of("token", token));
+    return this.client.sendAsync(request, HttpResponse.BodyHandlers.discarding()).thenApply(response -> response.statusCode() / 100 == 2);
+  }
+
+  private HttpRequest request(final String action, final Object payload) {
+    return HttpRequest.newBuilder(this.service.resolve("/internal/identity/" + action))
         .timeout("discord/sync".equals(action) ? DISCORD_SYNC_TIMEOUT : REQUEST_TIMEOUT)
         .header("Authorization", "Bearer " + this.key).header("Content-Type", "application/json")
         .POST(HttpRequest.BodyPublishers.ofString(JSON.toJson(payload))).build();
+  }
+
+  JsonObject post(String action, Object payload) {
+    final var request = this.request(action, payload);
     try {
       var result = this.client.send(request, HttpResponse.BodyHandlers.ofString());
       if (result.statusCode() == 409 && "poll".equals(action)) {

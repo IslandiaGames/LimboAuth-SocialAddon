@@ -20,37 +20,43 @@ package net.elytrium.limboauth.socialaddon;
 import com.velocitypowered.api.proxy.Player;
 import java.security.SecureRandom;
 import java.time.Clock;
-import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.UUID;
 import net.elytrium.limboauth.socialaddon.model.SocialPlayer.DatabaseField;
 
 /** One request per connection and provider. All UI credentials are single-use and distinct from each other. */
 final class SocialLinkCacheImplementation implements SocialLinkCache {
 
-  private static final Duration FRESHNESS = Duration.ofMinutes(5);
   private static final int TOKEN_BYTES = 32;
   private static final int MAX_WEB_LINKS = 2048;
   private final SecureRandom random = new SecureRandom();
   private final Clock clock;
   private final Map<String, WebInvite> web = new HashMap<>();
   private final Map<UUID, Session> connections = new HashMap<>();
+  private final Set<UUID> reauth = new HashSet<>();
   private final Map<Slot, String> credentials = new HashMap<>();
   private final Map<String, Invitation> invites = new HashMap<>();
-  private final Map<String, Request> awaitingBot = new HashMap<>();
-  private final Map<String, Request> awaitingGame = new HashMap<>();
+  private final Map<String, Pending> requests = new HashMap<>();
   private boolean closed;
 
   private record WebInvite(String nick, Contact contact, Instant expires) { }
 
   private record Slot(UUID id, DatabaseField field) { }
 
-  private record Invitation(Session session, DatabaseField field) { }
+  private record Invitation(Session session, DatabaseField field, Instant expires) { }
+
+  private enum Stage {
+    BOT, APPROVAL, GAME, COMMIT
+  }
+
+  private record Pending(Request request, Stage stage) { }
 
   SocialLinkCacheImplementation(final Clock clock) {
     this.clock = clock;
@@ -65,7 +71,7 @@ final class SocialLinkCacheImplementation implements SocialLinkCache {
       return Optional.empty();
     }
     final String token = this.credential();
-    this.web.put(token, new WebInvite(nick, contact, now.plus(FRESHNESS)));
+    this.web.put(token, new WebInvite(nick, contact, now.plus(LIFETIME)));
     return Optional.of(token);
   }
 
@@ -86,8 +92,7 @@ final class SocialLinkCacheImplementation implements SocialLinkCache {
     if (this.closed || !player.isActive()) {
       return;
     }
-    final Instant expires = allowed || discordEnabled && approvalVersion.isPresent() ? this.clock.instant().plus(FRESHNESS) : Instant.MIN;
-    final var session = new Session(player, player.getUniqueId(), expires, discordEnabled, approvalVersion);
+    final var session = new Session(player, player.getUniqueId(), allowed || approvalVersion.isPresent(), discordEnabled, approvalVersion);
     this.clear(session.id());
     this.connections.put(session.id(), session);
   }
@@ -99,17 +104,37 @@ final class SocialLinkCacheImplementation implements SocialLinkCache {
   }
 
   @Override
+  public synchronized boolean requiresLogin(final Player player) {
+    final var session = this.connections.get(player.getUniqueId());
+    return session != null && session.player() == player && player.isActive() && !session.linkAllowed();
+  }
+
+  @Override
+  public synchronized boolean beginReauth(final Player player) {
+    // One explicit reset per connection. A failed request can be retried without reconnecting.
+    return this.requiresLogin(player) && this.reauth.add(player.getUniqueId());
+  }
+
+  @Override
+  public synchronized void retryReauth(final Player player) {
+    if (this.requiresLogin(player)) {
+      this.reauth.remove(player.getUniqueId());
+    }
+  }
+
+  @Override
   public synchronized Optional<String> issue(final Player player, final DatabaseField field) {
     final var session = this.connections.get(player.getUniqueId());
     if (session == null || session.player() != player || !this.current(session)
-        || (field == DatabaseField.DISCORD_ID ? !session.discordEnabled() : session.approvalVersion().isPresent())) {
+        || field == DatabaseField.DISCORD_ID && !session.discordEnabled()) {
       return Optional.empty();
     }
     final var slot = new Slot(session.id(), field);
     this.cancel(slot);
     final String token = this.credential();
     this.credentials.put(slot, token);
-    this.invites.put(token, new Invitation(session, field));
+    // All confirmations share the deadline of this link, even if the connection has been active for hours.
+    this.invites.put(token, new Invitation(session, field, this.clock.instant().plus(LIFETIME)));
     return Optional.of(token);
   }
 
@@ -120,7 +145,7 @@ final class SocialLinkCacheImplementation implements SocialLinkCache {
 
   private Invitation invitation(final String token, final DatabaseField field) {
     final var invite = this.invites.get(token);
-    if (invite == null || invite.field() != field || !this.current(invite.session())) {
+    if (invite == null || invite.field() != field || !this.current(invite.session()) || !this.clock.instant().isBefore(invite.expires())) {
       throw new IllegalArgumentException("Invalid invitation");
     }
     return invite;
@@ -129,56 +154,108 @@ final class SocialLinkCacheImplementation implements SocialLinkCache {
   @Override
   public synchronized Request reserve(final String token, final Contact contact, final OptionalLong approvedVersion) {
     final var invite = this.invitation(token, contact.field());
-    // The authenticated bridge reports approval only after the existing account channel has confirmed this pair.
-    if (!invite.session().approvalVersion().equals(approvedVersion)) {
-      throw new IllegalArgumentException("Discord confirmation required");
+    // Discord obtains account approval before reservation. Bots must first identify the consenting contact.
+    final boolean discord = contact.field() == DatabaseField.DISCORD_ID;
+    if (discord ? !invite.session().approvalVersion().equals(approvedVersion) : approvedVersion.isPresent()) {
+      throw new IllegalArgumentException("Invalid account approval");
     }
-    this.invites.remove(token);
-    final var request = new Request(invite.session(), contact, this.credential());
-    this.credentials.put(new Slot(invite.session().id(), contact.field()), request.token());
-    // Discord already showed both identities and obtained consent in the OAuth flow.
-    final var destination = contact.field() == DatabaseField.DISCORD_ID ? this.awaitingGame : this.awaitingBot;
-    destination.put(request.token(), request);
+    return this.transition(invite.session(), contact, invite.expires(), discord ? Stage.GAME : Stage.BOT);
+  }
+
+  private Request transition(final Session session, final Contact contact, final Instant expires, final Stage stage) {
+    final var slot = new Slot(session.id(), contact.field());
+    this.cancel(slot);
+    final var request = new Request(session, contact, this.credential(), expires);
+    this.credentials.put(slot, request.token());
+    this.requests.put(request.token(), new Pending(request, stage));
     return request;
+  }
+
+  private Request awaiting(final String token, final Stage stage) {
+    final var pending = this.requests.get(token);
+    if (pending == null || pending.stage() != stage || !this.current(pending.request())) {
+      throw new IllegalArgumentException("Invalid link confirmation");
+    }
+    return pending.request();
   }
 
   @Override
   public synchronized Request decideBot(final String token, final DatabaseField field, final long id, final boolean approve) {
-    final var request = this.awaitingBot.get(token);
-    if (request == null || field != request.contact().field() || id != request.contact().id() || !this.current(request.session())) {
+    final var request = this.awaiting(token, Stage.BOT);
+    if (field != request.contact().field() || id != request.contact().id()) {
       throw new IllegalArgumentException("Invalid provider confirmation");
     }
-    final var slot = new Slot(request.session().id(), field);
-    this.cancel(slot);
     if (!approve) {
+      this.cancel(new Slot(request.session().id(), field));
       return request;
     }
-    final var confirmed = new Request(request.session(), request.contact(), this.credential());
-    this.credentials.put(slot, confirmed.token());
-    this.awaitingGame.put(confirmed.token(), confirmed);
-    return confirmed;
+    final var next = request.session().approvalVersion().isPresent() ? Stage.APPROVAL : Stage.GAME;
+    return this.transition(request.session(), request.contact(), request.expires(), next);
   }
 
   @Override
-  public synchronized Request decideGame(final String token, final Player player) {
-    final var request = this.awaitingGame.get(token);
-    if (request == null || request.session().player() != player || !this.current(request.session())) {
+  public synchronized Request previewApproval(final String token) {
+    return this.awaiting(token, Stage.APPROVAL);
+  }
+
+  @Override
+  public synchronized Request approve(final String token, final long version) {
+    final var request = this.previewApproval(token);
+    if (!request.session().approvalVersion().equals(OptionalLong.of(version))) {
+      throw new IllegalArgumentException("Invalid account approval");
+    }
+    return this.transition(request.session(), request.contact(), request.expires(), Stage.GAME);
+  }
+
+  @Override
+  public synchronized void cancelApproval(final String token) {
+    final var pending = this.requests.get(token);
+    if (pending != null && pending.stage() == Stage.APPROVAL) {
+      final var request = pending.request();
+      this.cancel(new Slot(request.session().id(), request.contact().field()));
+    }
+  }
+
+  @Override
+  public synchronized Request decideGame(final String token, final Player player, final boolean approve) {
+    final var request = this.awaiting(token, Stage.GAME);
+    if (request.session().player() != player) {
       throw new IllegalArgumentException("Invalid game confirmation");
     }
-    this.cancel(new Slot(request.session().id(), request.contact().field()));
+    if (approve) {
+      // Consume the button but retain ownership so a reissue can still invalidate a queued database write.
+      this.requests.put(token, new Pending(request, Stage.COMMIT));
+    } else {
+      this.cancel(new Slot(request.session().id(), request.contact().field()));
+    }
     return request;
   }
 
   @Override
   public synchronized boolean current(final Session session) {
-    return this.connections.get(session.id()) == session && session.player().isActive()
-        && session.id().equals(session.player().getUniqueId()) && this.clock.instant().isBefore(session.expires());
+    return this.connections.get(session.id()) == session && session.linkAllowed() && session.player().isActive()
+        && session.id().equals(session.player().getUniqueId());
+  }
+
+  @Override
+  public synchronized boolean current(final Request request) {
+    final var pending = this.requests.get(request.token());
+    return pending != null && pending.request() == request && this.current(request.session()) && this.clock.instant().isBefore(request.expires());
+  }
+
+  @Override
+  public synchronized void advanceVersion(final Session session, final long version) {
+    if (!this.current(session) || session.approvalVersion().isEmpty() || version <= session.approvalVersion().getAsLong()) {
+      return;
+    }
+    this.clear(session.id());
+    this.connections.put(session.id(), new Session(session.player(), session.id(), true, session.discordEnabled(), OptionalLong.of(version)));
   }
 
   @Override
   public synchronized void restrict(final UUID id) {
     this.clear(id);
-    this.connections.computeIfPresent(id, (key, session) -> new Session(session.player(), key, Instant.MIN, false, OptionalLong.empty()));
+    this.connections.computeIfPresent(id, (key, session) -> new Session(session.player(), key, false, false, OptionalLong.empty()));
   }
 
   @Override
@@ -191,6 +268,7 @@ final class SocialLinkCacheImplementation implements SocialLinkCache {
   }
 
   private void clear(final UUID id) {
+    this.reauth.remove(id);
     for (final var field : DatabaseField.values()) {
       this.cancel(new Slot(id, field));
     }
@@ -200,8 +278,7 @@ final class SocialLinkCacheImplementation implements SocialLinkCache {
     final String previous = this.credentials.remove(slot);
     if (previous != null) {
       this.invites.remove(previous);
-      this.awaitingBot.remove(previous);
-      this.awaitingGame.remove(previous);
+      this.requests.remove(previous);
     }
   }
 
@@ -215,10 +292,10 @@ final class SocialLinkCacheImplementation implements SocialLinkCache {
   public synchronized void close() {
     this.closed = true;
     this.connections.clear();
+    this.reauth.clear();
     this.credentials.clear();
     this.web.clear();
     this.invites.clear();
-    this.awaitingBot.clear();
-    this.awaitingGame.clear();
+    this.requests.clear();
   }
 }

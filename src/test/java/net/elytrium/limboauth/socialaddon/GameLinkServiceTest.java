@@ -35,6 +35,8 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicReference;
 import net.elytrium.limboauth.socialaddon.model.SocialPlayer.DatabaseField;
 import net.elytrium.limboauth.socialaddon.social.AbstractSocial.ButtonItem;
 import net.elytrium.limboauth.socialaddon.social.AbstractSocial.ButtonVisibility;
@@ -51,8 +53,13 @@ class GameLinkServiceTest {
   private final SocialManager messages = mock(SocialManager.class);
   private final DiscordSocial discord = mock(DiscordSocial.class);
   private final GameLinkService.Commit commit = mock(GameLinkService.Commit.class);
+  private final AtomicReference<String> approval = new AtomicReference<>();
+  private final CompletableFuture<Boolean> delivery = new CompletableFuture<>();
   private final GameLinkService service = new GameLinkService(this.cache, "https://islandia.test/account/", "addsocial",
-      this.messages, Runnable::run, this.commit);
+      this.messages, Runnable::run, this.commit, token -> {
+        this.approval.set(token);
+        return this.delivery;
+      });
 
   @BeforeEach
   void prepare() {
@@ -99,12 +106,62 @@ class GameLinkServiceTest {
     verify(this.commit).bind(request.capture());
     assertThat(request.getValue().session().player()).isSameAs(this.owner);
     assertThat(request.getValue().contact().display()).isEqualTo("Telegram @account (ID 87)");
+    assertThat(this.approval.get()).isNull();
+  }
+
+  @Test
+  void trusted_telegram_consent_requires_an_independent_approval_before_the_game_prompt() throws Exception {
+    final String token = this.consentFromTrustedLogin();
+    assertThat(this.cache.previewApproval(token).contact().account()).isEqualTo("@account (ID 87)");
+    this.delivery.complete(true);
+    verify(this.messages).broadcastMessage(eq("TELEGRAM_ID"), eq(87L), contains("почту"));
+    verify(this.messages, never()).broadcastMessage(eq("TELEGRAM_ID"), eq(87L), contains(token));
+    assertThatIllegalArgumentException().isThrownBy(() -> this.service.approveBot(token, 6));
+    verify(this.owner, never()).sendMessage(any(Component.class));
+    assertThat(this.service.approveBot(token, 7)).isEqualTo("Fixture");
+    assertThatIllegalArgumentException().isThrownBy(() -> this.service.approveBot(token, 7));
+    final var prompt = ArgumentCaptor.forClass(Component.class);
+    verify(this.owner).sendMessage(prompt.capture());
+    verify(this.commit, never()).bind(any());
+    final var confirm = prompt.getValue().children().stream().map(Component::clickEvent).filter(Objects::nonNull).findFirst().orElseThrow();
+    assertThat(confirm.value()).doesNotContain(token);
+    this.service.decideGame(this.owner, confirm.value().split(" ")[2], true);
+    verify(this.commit).bind(any());
+  }
+
+  @Test
+  void failed_delivery_cancels_the_pending_approval() {
+    final var token = this.consentFromTrustedLogin();
+    this.delivery.completeExceptionally(new IllegalStateException("Delivery unavailable"));
+    assertThatIllegalArgumentException().isThrownBy(() -> this.service.approveBot(token, 7));
+    verify(this.owner, never()).sendMessage(any(Component.class));
+    verify(this.messages).broadcastMessage(eq("TELEGRAM_ID"), eq(87L), contains("/addsocial"));
+  }
+
+  @Test
+  void late_delivery_does_not_cancel_a_reissued_invitation() {
+    final String token = this.consentFromTrustedLogin();
+    final String replacement = this.cache.issue(this.owner, DatabaseField.TELEGRAM_ID).orElseThrow();
+    this.delivery.complete(false);
+    assertThatIllegalArgumentException().isThrownBy(() -> this.service.approveBot(token, 7));
+    assertThat(this.cache.reserve(replacement, new SocialLinkCache.Contact(DatabaseField.TELEGRAM_ID, 87L, "account"))).isNotNull();
+    verify(this.messages, never()).broadcastMessage(eq("TELEGRAM_ID"), eq(87L), any(String.class));
+  }
+
+  private String consentFromTrustedLogin() {
+    this.cache.admit(this.owner, false, true, OptionalLong.of(7L));
+    final var token = this.cache.issue(this.owner, DatabaseField.TELEGRAM_ID).orElseThrow();
+    final var pending = this.cache.reserve(token, new SocialLinkCache.Contact(DatabaseField.TELEGRAM_ID, 87L, "account"));
+    assertThat(this.service.decideBot("TELEGRAM_ID", 87L, "link_yes:" + pending.token())).isTrue();
+    assertThat(this.approval.get()).isNotNull().isNotIn(token, pending.token());
+    return this.approval.get();
   }
 
   @Test
   void delayed_commit_cannot_attach_after_the_original_player_leaves() throws Exception {
     final var queued = new ArrayDeque<Runnable>();
-    final var delayed = new GameLinkService(this.cache, "https://islandia.test/account/", "addsocial", this.messages, queued::add, this.commit);
+    final var delayed = new GameLinkService(this.cache, "https://islandia.test/account/", "addsocial", this.messages, queued::add,
+        this.commit, ignored -> this.delivery);
     final String token = this.cache.issue(this.owner, DatabaseField.DISCORD_ID).orElseThrow();
     final var request = this.cache.reserve(token, new SocialLinkCache.Contact(DatabaseField.DISCORD_ID, 32L, "user"));
     delayed.decideGame(this.owner, request.token(), true);

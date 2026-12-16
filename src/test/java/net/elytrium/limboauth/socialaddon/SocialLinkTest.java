@@ -38,6 +38,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -51,8 +52,10 @@ import net.elytrium.commons.kyori.serialization.Serializers;
 import net.elytrium.limboauth.socialaddon.command.ValidateLinkCommand;
 import net.elytrium.limboauth.socialaddon.listener.SocialLinkListener;
 import net.elytrium.limboauth.socialaddon.model.SocialPlayer;
+import net.elytrium.limboauth.socialaddon.model.SocialPlayer.DatabaseField;
 import net.elytrium.limboauth.thirdparty.com.j256.ormlite.dao.Dao;
 import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.ComponentIteratorType;
 import net.kyori.adventure.text.TextComponent;
 import net.kyori.adventure.text.event.ClickEvent;
 import net.kyori.adventure.text.format.NamedTextColor;
@@ -89,6 +92,112 @@ class SocialLinkTest {
     assertThat(urls(values.get(2))).containsExactly("https://vk.me/test_bot");
     assertThat(urls(values.get(3))).hasSize(3);
     verify(addon, never()).linkSocial(any(), any(), any());
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void repeated_commands_replace_the_greeting_and_offer_only_personal_links_for_unbound_services() throws Exception {
+    final var settings = this.settings();
+    final var player = player();
+    final var links = mock(GameLinkService.class);
+    when(links.admitted(player)).thenReturn(true);
+    final String telegram = settings.MAIN.TELEGRAM.CONTACT + "?start=invitation";
+    when(links.issue(player, DatabaseField.TELEGRAM_ID, settings.MAIN.TELEGRAM.CONTACT)).thenReturn(Optional.of(telegram));
+    final var social = mock(SocialPlayer.class);
+    when(social.getDiscordID()).thenReturn(42L);
+    when(social.getTelegramID()).thenReturn(null);
+    when(social.getVkID()).thenReturn(null);
+    final Dao<SocialPlayer, String> dao = mock(Dao.class);
+    when(dao.queryForId("fixture")).thenReturn(social);
+    final var listener = new SocialLinkListener(dao, this.menu(settings, Optional.of(links)), mock(Logger.class), System::nanoTime);
+    listener.onServerConnected(new ServerPostConnectEvent(player, null));
+    final var addon = mock(Addon.class);
+    when(addon.identity()).thenReturn(mock(GameIdentity.class));
+    final var command = new ValidateLinkCommand(addon, listener::request);
+    final var invocation = mock(SimpleCommand.Invocation.class);
+    when(invocation.source()).thenReturn(player);
+    when(invocation.arguments()).thenReturn(new String[0]);
+    when(invocation.alias()).thenReturn("addds", "addsocial");
+    command.execute(invocation);
+    command.execute(invocation);
+    verify(dao, never()).queryForId(any());
+    listener.retryPending();
+    listener.retryPending();
+    final var message = ArgumentCaptor.forClass(Component.class);
+    verify(player).sendMessage(message.capture());
+    verify(dao).queryForId("fixture");
+    verify(links, never()).issue(player, DatabaseField.DISCORD_ID, settings.MAIN.DISCORD.CONTACT);
+    assertThat(urls(message.getValue())).containsExactly(telegram);
+    assertThat(text(message.getValue())).contains("[Telegram]", "[Discord ✓]", "[VK] ×").doesNotContain("Войти с паролем");
+    assertThat(hints(message.getValue())).contains("5 мин.", "/addsocial", "уже привязан", "временно недоступен").doesNotContain("!account link");
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void command_before_admission_does_not_reveal_the_players_links() throws Exception {
+    final var links = mock(GameLinkService.class);
+    final var player = player();
+    final Dao<SocialPlayer, String> dao = mock(Dao.class);
+    final var listener = new SocialLinkListener(dao, this.menu(this.settings(), Optional.of(links)), mock(Logger.class), System::nanoTime);
+    listener.request(player, "addsocial");
+    listener.retryPending();
+    verify(dao, never()).queryForId(any());
+    verify(links, never()).issue(any(), any(), any());
+    final var message = ArgumentCaptor.forClass(Component.class);
+    verify(player).sendMessage(message.capture());
+    assertThat(text(message.getValue())).contains("Завершите вход");
+  }
+
+  @Test
+  void password_login_is_an_explicit_action_and_not_shown_when_every_service_is_linked() throws Exception {
+    final var links = mock(GameLinkService.class);
+    final var player = player();
+    when(links.requiresLogin(player)).thenReturn(true);
+    final var menu = this.menu(this.settings(), Optional.of(links));
+    final var message = menu.announcement(player).orElseThrow();
+    assertThat(text(message)).contains("[Войти с паролем]");
+    assertThat(urls(message)).isEmpty();
+    assertThat(hints(message)).contains("Сбросить автовход").doesNotContain("!account link");
+    final var clicks = new ArrayList<ClickEvent>();
+    for (final var part : message.iterable(ComponentIteratorType.DEPTH_FIRST)) {
+      final var click = part.clickEvent();
+      if (click != null) {
+        clicks.add(click);
+      }
+    }
+    assertThat(clicks).containsExactly(ClickEvent.runCommand("/addsocial reauth"));
+    final var linked = menu.announcement(player, Set.of(DatabaseField.values())).orElseThrow();
+    assertThat(text(linked)).contains("[Telegram ✓]", "[VK ✓]", "[Discord ✓]").doesNotContain("Войти с паролем");
+    verify(links, never()).issue(any(), any(), any());
+    final var addon = mock(Addon.class);
+    final var identity = mock(GameIdentity.class);
+    when(addon.identity()).thenReturn(identity);
+    final var invocation = mock(SimpleCommand.Invocation.class);
+    when(invocation.source()).thenReturn(player);
+    when(invocation.arguments()).thenReturn(new String[]{"reauth"});
+    new ValidateLinkCommand(addon, menu).execute(invocation);
+    verify(identity).resetAutoLogin(player);
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void command_during_an_announcement_lookup_prevents_the_stale_result_from_issuing_links() throws Exception {
+    final var links = mock(GameLinkService.class);
+    final var player = player();
+    when(links.admitted(player)).thenReturn(true);
+    final Dao<SocialPlayer, String> dao = mock(Dao.class);
+    final var listener = new SocialLinkListener(dao, this.menu(this.settings(), Optional.of(links)), mock(Logger.class), System::nanoTime);
+    when(dao.queryForId("fixture")).thenAnswer(ignored -> {
+      listener.request(player, "addvk");
+      return null;
+    }).thenReturn(null);
+    listener.onServerConnected(new ServerPostConnectEvent(player, null));
+    listener.retryPending();
+    listener.retryPending();
+    final var message = ArgumentCaptor.forClass(Component.class);
+    verify(player).sendMessage(message.capture());
+    assertThat(text(message.getValue())).contains("[VK]").doesNotContain("Telegram", "Discord");
+    verify(links).issue(player, DatabaseField.VK_ID, "https://vk.me/test_bot");
   }
 
   @Test
@@ -401,8 +510,23 @@ class SocialLinkTest {
   }
 
   private SocialLinkMenu menu(Settings settings) {
-    Serializer serializer = new Serializer(Objects.requireNonNull(Serializers.LEGACY_AMPERSAND.getSerializer()));
-    return new SocialLinkMenu(settings.MAIN, serializer, mock(Logger.class), ignored -> Optional.empty());
+    return this.menu(settings, Optional.empty());
+  }
+
+  private SocialLinkMenu menu(final Settings settings, final Optional<GameLinkService> links) {
+    final var serializer = new Serializer(Objects.requireNonNull(Serializers.LEGACY_AMPERSAND.getSerializer()));
+    return new SocialLinkMenu(settings.MAIN, serializer, mock(Logger.class), ignored -> Optional.empty(), links);
+  }
+
+  private static String hints(final Component message) {
+    final var hints = new StringBuilder();
+    for (final var part : message.iterable(ComponentIteratorType.DEPTH_FIRST)) {
+      final var hover = part.hoverEvent();
+      if (hover != null && hover.value() instanceof Component hint) {
+        hints.append(text(hint));
+      }
+    }
+    return hints.toString();
   }
 
   private static Player player() {

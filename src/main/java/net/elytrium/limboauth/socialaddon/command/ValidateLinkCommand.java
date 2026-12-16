@@ -23,6 +23,7 @@ import com.velocitypowered.api.proxy.Player;
 import java.sql.SQLException;
 import java.util.List;
 import java.util.Locale;
+import java.util.function.BiConsumer;
 import net.elytrium.commons.config.Placeholders;
 import net.elytrium.limboauth.socialaddon.Addon;
 import net.elytrium.limboauth.socialaddon.Settings;
@@ -31,11 +32,15 @@ import net.elytrium.limboauth.socialaddon.SocialLinkMenu;
 public class ValidateLinkCommand implements SimpleCommand {
 
   private final Addon addon;
-  private final SocialLinkMenu linkMenu;
+  private final BiConsumer<Player, String> showMenu;
 
-  public ValidateLinkCommand(Addon addon, SocialLinkMenu linkMenu) {
+  public ValidateLinkCommand(final Addon addon, final SocialLinkMenu linkMenu) {
+    this(addon, (player, alias) -> player.sendMessage(linkMenu.usage(player, alias)));
+  }
+
+  public ValidateLinkCommand(final Addon addon, final BiConsumer<Player, String> showMenu) {
     this.addon = addon;
-    this.linkMenu = linkMenu;
+    this.showMenu = showMenu;
   }
 
   @Override
@@ -47,12 +52,16 @@ public class ValidateLinkCommand implements SimpleCommand {
       Player player = (Player) source;
 
       final var identity = this.addon.identity();
+      if (identity != null && args.length == 1 && "reauth".equals(args[0])) {
+        identity.resetAutoLogin(player);
+        return;
+      }
       if (identity != null && args.length == 2 && ("accept".equals(args[0]) || "decline".equals(args[0]))) {
         identity.decideLink(player, args[1], "accept".equals(args[0]));
         return;
       }
       if (args.length == 0 || identity != null) {
-        this.sendUsage(player, invocation.alias());
+        this.showMenu.accept(player, invocation.alias());
       } else {
         try {
           String username = player.getUsername().toLowerCase(Locale.ROOT);
@@ -72,19 +81,15 @@ public class ValidateLinkCommand implements SimpleCommand {
 
             this.addon.removeCode(username);
           } else {
-            this.sendUsage(player, invocation.alias());
+            this.showMenu.accept(player, invocation.alias());
           }
         } catch (NumberFormatException ignored) {
-          this.sendUsage(player, invocation.alias());
+          this.showMenu.accept(player, invocation.alias());
         } catch (SQLException ex) {
           throw new IllegalStateException(ex);
         }
       }
     }
-  }
-
-  private void sendUsage(Player player, String alias) {
-    player.sendMessage(this.linkMenu.usage(player, alias));
   }
 
   @Override

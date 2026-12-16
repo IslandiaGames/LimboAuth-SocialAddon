@@ -86,7 +86,7 @@ public class Settings extends YamlConfig {
     public List<String> AFTER_LINKAGE_COMMANDS = List.of("alert {NICKNAME} has linked a social account");
     public List<String> AFTER_UNLINKAGE_COMMANDS = List.of();
     public List<String> START_MESSAGES = List.of("/start", "Начать");
-    public String START_REPLY = "Use /addsocial in game or send '!account link <nickname>' here to confirm your account on the website.";
+    public String START_REPLY = "Run /addsocial in Minecraft and open this service from the new message. Never send the bot your password.";
 
     @Comment("Addon will print all exceptions if this parameter is set to true.")
     public boolean DEBUG = false;

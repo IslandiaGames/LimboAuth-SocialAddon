@@ -635,7 +635,7 @@ public class Addon {
 
     commandManager.register(
         Settings.IMP.MAIN.LINKAGE_MAIN_CMD,
-        new ValidateLinkCommand(this, linkMenu),
+        this.identity == null ? new ValidateLinkCommand(this, linkMenu) : new ValidateLinkCommand(this, this.linkListener::request),
         Settings.IMP.MAIN.LINKAGE_ALIAS_CMD.toArray(new String[0])
     );
     commandManager.register(
