@@ -42,9 +42,13 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 import net.elytrium.commons.config.Placeholders;
 import net.elytrium.commons.kyori.serialization.Serializer;
@@ -87,6 +91,8 @@ import org.slf4j.Logger;
 )
 public class Addon {
 
+  private static final int MENU_READERS = 2;
+  private static final int MENU_QUEUE_CAPACITY = 256;
   private static final String INFO_BTN = "info";
   private static final String BLOCK_BTN = "block";
   private static final String TOTP_BTN = "2fa";
@@ -116,7 +122,8 @@ public class Addon {
   private GeoIp geoIp;
   private ScheduledTask purgeCacheTask;
   private ScheduledTask linkInvitationTask;
-  private SocialLinkListener linkListener;
+  private ExecutorService menuReaders;
+  private volatile SocialLinkListener linkListener;
   private LimboAuthListener authListener;
   private volatile GameIdentity identity;
 
@@ -547,6 +554,7 @@ public class Addon {
         return;
       }
 
+      this.socialLinksChanged(player.getLowercaseNickname());
       if (result == SocialUnlinkRepository.Result.ALL_UNLINKED) {
         this.socialManager.unregisterHook(player);
 
@@ -612,7 +620,15 @@ public class Addon {
     this.server.getEventManager().register(this, this.authListener);
     SocialLinkMenu linkMenu = new SocialLinkMenu(Settings.IMP.MAIN, SERIALIZER, this.logger, this.socialManager::getPublicContact,
         Optional.ofNullable(this.identity).map(GameIdentity::gameLinks));
-    this.linkListener = new SocialLinkListener(this.dao, linkMenu, this.logger, System::nanoTime);
+    // A burst of cold menus must not occupy the proxy's scheduler or the login workers.
+    final var readerId = new AtomicInteger();
+    this.menuReaders = new ThreadPoolExecutor(MENU_READERS, MENU_READERS, 0, TimeUnit.SECONDS,
+        new ArrayBlockingQueue<>(MENU_QUEUE_CAPACITY), task -> {
+          final var thread = new Thread(task, "islandia-social-menu-" + readerId.incrementAndGet());
+          thread.setDaemon(true);
+          return thread;
+        });
+    this.linkListener = new SocialLinkListener(this.dao, linkMenu, this.logger, System::nanoTime, this.menuReaders);
     this.server.getEventManager().register(this, this.linkListener);
     this.linkInvitationTask = this.server.getScheduler().buildTask(this, this.linkListener::retryPending)
         .repeat(2, TimeUnit.SECONDS).schedule();
@@ -666,6 +682,9 @@ public class Addon {
     if (this.linkListener != null) {
       this.linkListener.stop();
     }
+    if (this.menuReaders != null) {
+      this.menuReaders.shutdownNow();
+    }
     if (this.linkInvitationTask != null) {
       this.linkInvitationTask.cancel();
     }
@@ -682,6 +701,7 @@ public class Addon {
     try {
       SocialPlayer player = this.dao.queryForId(nickname.toLowerCase(Locale.ROOT));
       if (player != null && this.dao.delete(player) == 1) {
+        this.socialLinksChanged(nickname);
         this.socialManager.unregisterHook(player);
       }
     } catch (SQLException e) {
@@ -703,6 +723,14 @@ public class Addon {
     updateBuilder.where().eq(SocialPlayer.LOWERCASE_NICKNAME_FIELD, lowercaseNickname);
     updateBuilder.updateColumnValue(dbField, id);
     updateBuilder.update();
+    this.socialLinksChanged(lowercaseNickname);
+  }
+
+  void socialLinksChanged(final String nickname) {
+    final var listener = this.linkListener;
+    if (listener != null) {
+      this.server.getPlayer(nickname).ifPresent(listener::invalidate);
+    }
   }
 
   void afterFirstLink(final String nickname) {

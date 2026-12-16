@@ -33,6 +33,8 @@ import com.velocitypowered.api.proxy.Player;
 import com.velocitypowered.api.proxy.server.RegisteredServer;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.SQLException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -44,6 +46,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -109,7 +112,8 @@ class SocialLinkTest {
     when(social.getVkID()).thenReturn(null);
     final Dao<SocialPlayer, String> dao = mock(Dao.class);
     when(dao.queryForId("fixture")).thenReturn(social);
-    final var listener = new SocialLinkListener(dao, this.menu(settings, Optional.of(links)), mock(Logger.class), System::nanoTime);
+    final var queued = new ArrayDeque<Runnable>();
+    final var listener = new SocialLinkListener(dao, this.menu(settings, Optional.of(links)), mock(Logger.class), System::nanoTime, queued::add);
     listener.onServerConnected(new ServerPostConnectEvent(player, null));
     final var addon = mock(Addon.class);
     when(addon.identity()).thenReturn(mock(GameIdentity.class));
@@ -121,6 +125,10 @@ class SocialLinkTest {
     command.execute(invocation);
     command.execute(invocation);
     verify(dao, never()).queryForId(any());
+    verify(player, never()).sendMessage(any(Component.class));
+    assertThat(queued).hasSize(1);
+    queued.remove().run();
+    verify(player).sendMessage(any(Component.class));
     listener.retryPending();
     listener.retryPending();
     final var message = ArgumentCaptor.forClass(Component.class);
@@ -138,7 +146,7 @@ class SocialLinkTest {
     final var links = mock(GameLinkService.class);
     final var player = player();
     final Dao<SocialPlayer, String> dao = mock(Dao.class);
-    final var listener = new SocialLinkListener(dao, this.menu(this.settings(), Optional.of(links)), mock(Logger.class), System::nanoTime);
+    final var listener = new SocialLinkListener(dao, this.menu(this.settings(), Optional.of(links)), mock(Logger.class), System::nanoTime, Runnable::run);
     listener.request(player, "addsocial");
     listener.retryPending();
     verify(dao, never()).queryForId(any());
@@ -186,7 +194,7 @@ class SocialLinkTest {
     final var player = player();
     when(links.admitted(player)).thenReturn(true);
     final Dao<SocialPlayer, String> dao = mock(Dao.class);
-    final var listener = new SocialLinkListener(dao, this.menu(this.settings(), Optional.of(links)), mock(Logger.class), System::nanoTime);
+    final var listener = new SocialLinkListener(dao, this.menu(this.settings(), Optional.of(links)), mock(Logger.class), System::nanoTime, Runnable::run);
     when(dao.queryForId("fixture")).thenAnswer(ignored -> {
       listener.request(player, "addvk");
       return null;
@@ -198,6 +206,172 @@ class SocialLinkTest {
     verify(player).sendMessage(message.capture());
     assertThat(text(message.getValue())).contains("[VK]").doesNotContain("Telegram", "Discord");
     verify(links).issue(player, DatabaseField.VK_ID, "https://vk.me/test_bot");
+    verify(dao).queryForId("fixture");
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void repeated_commands_reissue_links_but_only_read_status_once_per_minute() throws Exception {
+    final var settings = this.settings();
+    final var player = player();
+    final var links = mock(GameLinkService.class);
+    when(links.admitted(player)).thenReturn(true);
+    final String contact = settings.MAIN.TELEGRAM.CONTACT;
+    when(links.issue(player, DatabaseField.TELEGRAM_ID, contact))
+        .thenReturn(Optional.of(contact + "?start=first")).thenReturn(Optional.of(contact + "?start=second"));
+    final Dao<SocialPlayer, String> dao = mock(Dao.class);
+    final var social = mock(SocialPlayer.class);
+    when(social.getTelegramID()).thenReturn(12L);
+    when(dao.queryForId("fixture")).thenReturn(null).thenReturn(social);
+    final var clock = new AtomicLong();
+    final var queued = new ArrayDeque<Runnable>();
+    final var listener = new SocialLinkListener(dao, this.menu(settings, Optional.of(links)), mock(Logger.class), clock::get, queued::add);
+    listener.onServerConnected(new ServerPostConnectEvent(player, null));
+    listener.retryPending();
+    clock.set(TimeUnit.SECONDS.toNanos(59));
+    listener.request(player, "addsocial");
+    verify(dao).queryForId("fixture");
+    assertThat(queued).isEmpty();
+    clock.set(TimeUnit.MINUTES.toNanos(1));
+    listener.request(player, "addtg");
+    queued.remove().run();
+    verify(dao, times(2)).queryForId("fixture");
+    final var messages = ArgumentCaptor.forClass(Component.class);
+    verify(player, times(3)).sendMessage(messages.capture());
+    final var values = messages.getAllValues();
+    assertThat(urls(values.get(0))).containsExactly(contact + "?start=first");
+    assertThat(urls(values.get(1))).containsExactly(contact + "?start=second");
+    assertThat(text(values.get(2))).contains("[Telegram ✓]");
+    assertThat(urls(values.get(2))).isEmpty();
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void changes_during_and_after_lookup_refresh_checkmarks_without_reusing_stale_results() throws Exception {
+    final var player = player();
+    final Dao<SocialPlayer, String> dao = mock(Dao.class);
+    final var linked = mock(SocialPlayer.class);
+    when(linked.getDiscordID()).thenReturn(42L);
+    final var queued = new ArrayDeque<Runnable>();
+    final var listener = new SocialLinkListener(dao, this.menu(this.settings()), mock(Logger.class), () -> 0L, queued::add);
+    when(dao.queryForId("fixture")).thenAnswer(ignored -> {
+      listener.invalidate(player);
+      return null;
+    }).thenReturn(linked).thenReturn(null);
+    listener.request(player, "addsocial");
+    queued.remove().run();
+    verify(player, never()).sendMessage(any(Component.class));
+    queued.remove().run();
+    listener.invalidate(player);
+    listener.request(player, "addsocial");
+    queued.remove().run();
+    final var messages = ArgumentCaptor.forClass(Component.class);
+    verify(player, times(2)).sendMessage(messages.capture());
+    assertThat(text(messages.getAllValues().get(0))).contains("[Discord ✓]");
+    assertThat(text(messages.getAllValues().get(1))).contains("[Discord]");
+    verify(dao, times(3)).queryForId("fixture");
+    assertThat(queued).isEmpty();
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void commands_retry_a_failed_read_and_cancel_scheduled_work_on_disconnect_or_reload() throws Exception {
+    final var player = player();
+    final Dao<SocialPlayer, String> dao = mock(Dao.class);
+    final var queued = new ArrayDeque<Runnable>();
+    final var listener = new SocialLinkListener(dao, this.menu(this.settings()), mock(Logger.class), () -> 0L, queued::add);
+    when(dao.queryForId("fixture")).thenThrow(new SQLException("Unavailable")).thenReturn(null);
+    listener.request(player, "addsocial");
+    queued.remove().run();
+    listener.request(player, "addsocial");
+    queued.remove().run();
+    final var disconnect = mock(DisconnectEvent.class);
+    when(disconnect.getPlayer()).thenReturn(player);
+    listener.invalidate(player);
+    listener.request(player, "addsocial");
+    listener.onDisconnect(disconnect);
+    listener.request(player, "addsocial");
+    queued.remove().run();
+    listener.stop();
+    queued.remove().run();
+    final var messages = ArgumentCaptor.forClass(Component.class);
+    verify(player, times(2)).sendMessage(messages.capture());
+    assertThat(text(messages.getAllValues().get(0))).contains("Не удалось проверить привязки");
+    assertThat(urls(messages.getAllValues().get(1))).hasSize(3);
+    verify(dao, times(2)).queryForId("fixture");
+    assertThat(queued).isEmpty();
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void rejected_and_failed_lookups_release_the_connection_without_automatic_retries() throws Exception {
+    final var player = player();
+    final Dao<SocialPlayer, String> dao = mock(Dao.class);
+    final var queued = new ArrayDeque<Runnable>();
+    final var submitted = new AtomicInteger();
+    final var listener = new SocialLinkListener(dao, this.menu(this.settings()), mock(Logger.class), () -> 0L, task -> {
+      if (submitted.getAndIncrement() == 0) {
+        throw new RejectedExecutionException();
+      }
+      queued.add(task);
+    });
+    when(dao.queryForId("fixture")).thenThrow(new IllegalStateException("Closed")).thenReturn(null);
+    listener.request(player, "addsocial");
+    verify(dao, never()).queryForId(any());
+    listener.request(player, "addsocial");
+    queued.remove().run();
+    assertThat(queued).isEmpty();
+    listener.request(player, "addsocial");
+    queued.remove().run();
+    final var messages = ArgumentCaptor.forClass(Component.class);
+    verify(player, times(3)).sendMessage(messages.capture());
+    assertThat(text(messages.getAllValues().get(0))).contains("Повторите команду позже");
+    assertThat(text(messages.getAllValues().get(1))).contains("Повторите команду позже");
+    assertThat(urls(messages.getAllValues().get(2))).hasSize(3);
+    verify(dao, times(2)).queryForId("fixture");
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void command_burst_during_a_slow_query_uses_one_worker_and_sends_only_the_last_menu() throws Exception {
+    final var player = player();
+    final Dao<SocialPlayer, String> dao = mock(Dao.class);
+    final var entered = new CountDownLatch(1);
+    final var release = new CountDownLatch(1);
+    when(dao.queryForId("fixture")).thenAnswer(ignored -> {
+      entered.countDown();
+      assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+      return null;
+    });
+    final var menu = this.menu(this.settings());
+    final var executor = Executors.newFixedThreadPool(2);
+    final var submitted = new AtomicInteger();
+    final var listener = new SocialLinkListener(dao, menu, mock(Logger.class), System::nanoTime, task -> {
+      submitted.incrementAndGet();
+      executor.execute(task);
+    });
+    try {
+      listener.request(player, "addsocial");
+      assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
+      for (int call = 0; call < 100; call++) {
+        listener.request(player, "addsocial");
+      }
+      listener.request(player, "addvk");
+      verify(player, never()).sendMessage(any(Component.class));
+      release.countDown();
+      executor.shutdown();
+      assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+      assertThat(submitted.get()).isEqualTo(1);
+      verify(dao).queryForId("fixture");
+      final var message = ArgumentCaptor.forClass(Component.class);
+      verify(player).sendMessage(message.capture());
+      assertThat(urls(message.getValue())).containsExactly("https://vk.me/test_bot");
+    } finally {
+      release.countDown();
+      listener.stop();
+      executor.shutdownNow();
+      assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+    }
   }
 
   @Test
@@ -222,7 +396,7 @@ class SocialLinkTest {
   void invitation_follows_first_successful_connection_and_allows_a_new_login_after_disconnect() throws Exception {
     Settings settings = this.settings();
     Dao<SocialPlayer, String> dao = mock(Dao.class);
-    SocialLinkListener listener = new SocialLinkListener(dao, this.menu(settings), mock(Logger.class), System::nanoTime);
+    SocialLinkListener listener = new SocialLinkListener(dao, this.menu(settings), mock(Logger.class), System::nanoTime, Runnable::run);
     Player player = player();
     ServerPostConnectEvent connected = new ServerPostConnectEvent(player, null);
     listener.onServerConnected(connected);
@@ -253,7 +427,7 @@ class SocialLinkTest {
       assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
       return null;
     });
-    SocialLinkListener listener = new SocialLinkListener(dao, this.menu(settings), mock(Logger.class), () -> 0L);
+    SocialLinkListener listener = new SocialLinkListener(dao, this.menu(settings), mock(Logger.class), () -> 0L, Runnable::run);
     Player player = player();
     ServerPostConnectEvent connected = new ServerPostConnectEvent(player, null);
     ExecutorService executor = Executors.newFixedThreadPool(2);
@@ -285,7 +459,7 @@ class SocialLinkTest {
     Settings settings = this.settings();
     Dao<SocialPlayer, String> dao = mock(Dao.class);
     Settings.IMP.MAIN = settings.MAIN;
-    SocialLinkListener listener = new SocialLinkListener(dao, this.menu(settings), mock(Logger.class), System::nanoTime);
+    SocialLinkListener listener = new SocialLinkListener(dao, this.menu(settings), mock(Logger.class), System::nanoTime, Runnable::run);
     for (int links = 0; links < 8; ++links) {
       SocialPlayer social = new SocialPlayer("fixture");
       social.setTelegramID((links & 1) == 0 ? null : 12L);
@@ -328,7 +502,7 @@ class SocialLinkTest {
         field -> Optional.ofNullable(contacts.get(field)));
     Dao<SocialPlayer, String> dao = mock(Dao.class);
     AtomicLong clock = new AtomicLong();
-    SocialLinkListener listener = new SocialLinkListener(dao, menu, mock(Logger.class), clock::get);
+    SocialLinkListener listener = new SocialLinkListener(dao, menu, mock(Logger.class), clock::get, Runnable::run);
     Player player = player();
     listener.onServerConnected(new ServerPostConnectEvent(player, null));
     listener.retryPending();
@@ -379,7 +553,7 @@ class SocialLinkTest {
           field -> Optional.ofNullable(contacts.get(field)));
       Dao<SocialPlayer, String> dao = mock(Dao.class);
       AtomicLong clock = new AtomicLong();
-      SocialLinkListener listener = new SocialLinkListener(dao, menu, mock(Logger.class), clock::get);
+      SocialLinkListener listener = new SocialLinkListener(dao, menu, mock(Logger.class), clock::get, Runnable::run);
       Player player = player();
       listener.onServerConnected(new ServerPostConnectEvent(player, null));
       switch (scenario) {
@@ -417,7 +591,7 @@ class SocialLinkTest {
     SocialLinkMenu menu = new SocialLinkMenu(settings.MAIN, serializer, mock(Logger.class),
         field -> Optional.ofNullable(contacts.get(field)));
     Dao<SocialPlayer, String> dao = mock(Dao.class);
-    SocialLinkListener listener = new SocialLinkListener(dao, menu, mock(Logger.class), () -> 0L);
+    SocialLinkListener listener = new SocialLinkListener(dao, menu, mock(Logger.class), () -> 0L, Runnable::run);
     Player player = player();
     listener.onServerConnected(new ServerPostConnectEvent(player, null));
     SocialPlayer linked = new SocialPlayer("fixture");
@@ -451,7 +625,7 @@ class SocialLinkTest {
       }
       return linked;
     });
-    SocialLinkListener listener = new SocialLinkListener(dao, this.menu(settings), mock(Logger.class), () -> 0L);
+    SocialLinkListener listener = new SocialLinkListener(dao, this.menu(settings), mock(Logger.class), () -> 0L, Runnable::run);
     Player player = player();
     ServerPostConnectEvent connected = new ServerPostConnectEvent(player, null);
     ExecutorService executor = Executors.newSingleThreadExecutor();

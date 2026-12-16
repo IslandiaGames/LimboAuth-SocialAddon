@@ -1,7 +1,7 @@
 # Islandia SocialAddon
 
 Fork of Elytrium LimboAuth SocialAddon, based on commit
-`1bd5d1a332f4ffc42bc1c84299e4c00cbab7093d`. Version: `1.0.11-islandia.15`.
+`1bd5d1a332f4ffc42bc1c84299e4c00cbab7093d`. Version: `1.0.11-islandia.16`.
 
 ## Build and verification
 
@@ -36,6 +36,10 @@ Discord is blue (`&9`), and VK is dark aqua (`&3`). The commands `/addtg`,
 With shared identity the proxy waits for an approved and consumed login.
 Each invitation has five minutes from issuance, including all confirmations.
 Use `/addsocial` or a provider command at any time to request fresh links.
+Commands run immediately in the background, independently of the greeting timer.
+Overlapping requests share one database read and only the latest menu is shown.
+The proxy caches the set of linked providers for one minute per connection.
+Linking, unlinking and disconnecting clear that snapshot. Links are always issued anew.
 Reissuing a provider link cancels the previous request for that provider.
 Disconnecting cancels all requests. Keep the addresses private.
 
@@ -199,7 +203,7 @@ The existing mock tests do not establish an end-to-end login latency improvement
 
 Build the fork with the pinned wrapper using JDK 21:
 `bash gradlew test check shadowJar`. Copy
-`build/libs/LimboAuth-SocialAddon-1.0.11-islandia.15.jar` into the disposable Velocity
+`build/libs/LimboAuth-SocialAddon-1.0.11-islandia.16.jar` into the disposable Velocity
 template's `plugins` directory, together with the matching SocialAddon config.
 The selector checks the actual plugin ID/version before removing previous copies.
 Changing source/version files alone does not update the deployed plugin. A

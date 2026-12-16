@@ -23,6 +23,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -196,6 +197,11 @@ class GameLinkPostgresTest {
       if (reservation == Reservation.SUCCESS || approval) {
         assertThat(socials.queryForId("fixture").getDiscordID()).isEqualTo(456L);
         verify(manager).registerHook("DISCORD_ID", 456L);
+        verify(addon).socialLinksChanged("fixture");
+        final var unlink = Map.of("nickname", "Fixture", "id", id, "token", "", "field", "DISCORD_ID");
+        assertThat(post(bridge, "channel", unlink).statusCode()).isEqualTo(200);
+        assertThat(socials.queryForId("fixture").getDiscordID()).isNull();
+        verify(addon, times(2)).socialLinksChanged("fixture");
       } else {
         assertThat(socials.countOf()).isZero();
       }

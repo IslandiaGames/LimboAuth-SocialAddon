@@ -42,6 +42,9 @@ import net.elytrium.limboauth.socialaddon.social.AbstractSocial.ButtonItem;
 import net.elytrium.limboauth.socialaddon.social.AbstractSocial.ButtonVisibility;
 import net.elytrium.limboauth.socialaddon.social.DiscordSocial;
 import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.event.ClickEvent;
+import net.kyori.adventure.text.format.NamedTextColor;
+import net.kyori.adventure.text.format.TextDecoration;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -168,6 +171,22 @@ class GameLinkServiceTest {
     this.cache.disconnect(this.owner);
     queued.remove().run();
     verify(this.commit, never()).bind(any());
+  }
+
+  @Test
+  void game_prompt_has_bold_accept_and_decline_buttons() {
+    final String token = this.cache.issue(this.owner, DatabaseField.DISCORD_ID).orElseThrow();
+    this.service.discord(token, "42", "account.name", OptionalLong.empty());
+    final var prompt = ArgumentCaptor.forClass(Component.class);
+    verify(this.owner).sendMessage(prompt.capture());
+    final var buttons = prompt.getValue().children().stream().filter(part -> part.clickEvent() != null).toList();
+    assertThat(buttons).extracting(Component::color).containsExactly(NamedTextColor.GREEN, NamedTextColor.RED);
+    assertThat(buttons).allSatisfy(button -> {
+      assertThat(button.decoration(TextDecoration.BOLD)).isEqualTo(TextDecoration.State.TRUE);
+      assertThat(Objects.requireNonNull(button.clickEvent()).action()).isEqualTo(ClickEvent.Action.RUN_COMMAND);
+    });
+    assertThat(Objects.requireNonNull(buttons.get(0).clickEvent()).value()).startsWith("/addsocial accept ");
+    assertThat(Objects.requireNonNull(buttons.get(1).clickEvent()).value()).startsWith("/addsocial decline ");
   }
 
   @Test

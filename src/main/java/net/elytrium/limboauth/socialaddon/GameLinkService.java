@@ -32,6 +32,7 @@ import net.elytrium.limboauth.socialaddon.social.AbstractSocial.ButtonVisibility
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.event.ClickEvent;
 import net.kyori.adventure.text.format.NamedTextColor;
+import net.kyori.adventure.text.format.TextDecoration;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -174,10 +175,10 @@ final class GameLinkService {
         .append(Component.text(request.contact().display(), NamedTextColor.WHITE))
         .append(Component.text(" к " + player.getUsername() + "? Подтверждайте только свой аккаунт."))
         .append(Component.newline())
-        .append(Component.text("[Подтвердить]", NamedTextColor.GREEN)
+        .append(Component.text("[Подтвердить]", NamedTextColor.GREEN).decorate(TextDecoration.BOLD)
             .clickEvent(ClickEvent.runCommand("/" + this.command + " accept " + request.token())))
         .append(Component.space())
-        .append(Component.text("[Отклонить]", NamedTextColor.RED)
+        .append(Component.text("[Отклонить]", NamedTextColor.RED).decorate(TextDecoration.BOLD)
             .clickEvent(ClickEvent.runCommand("/" + this.command + " decline " + request.token()))));
   }
 

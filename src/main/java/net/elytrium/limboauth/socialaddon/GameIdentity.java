@@ -390,6 +390,7 @@ public final class GameIdentity implements AutoCloseable {
         if (body.get("clearSocial").getAsBoolean() && social != null) {
           this.addon.getSocialManager().unregisterHook(social);
           this.socials.delete(social);
+          this.addon.socialLinksChanged(nick);
           this.refreshDiscord();
         }
       }
@@ -443,6 +444,7 @@ public final class GameIdentity implements AutoCloseable {
     if (!raw.isEmpty()) {
       final var contact = this.linkCache.web(nick, raw, true);
       final var result = this.linkRepository.bind(nick, contact.field(), contact.id(), () -> true);
+      this.addon.socialLinksChanged(nick);
       this.linked(nick, contact, result);
     } else {
       var field = SocialPlayer.DatabaseField.valueOf(body.get("field").getAsString());
@@ -455,6 +457,7 @@ public final class GameIdentity implements AutoCloseable {
       if (update.update() != 1) {
         throw new IllegalArgumentException();
       }
+      this.addon.socialLinksChanged(nick);
       this.addon.getSocialManager().unregisterHook(field.name(), social);
     }
   }
@@ -501,6 +504,7 @@ public final class GameIdentity implements AutoCloseable {
     try {
       result = this.linkRepository.bind(nick, contact.field(), contact.id(),
           () -> this.linkCache.current(request) && System.nanoTime() - started < LINK_BUDGET_NANOS);
+      this.addon.socialLinksChanged(nick);
     } finally {
       this.channelChanged(session.id(), contact.field(), operation);
       // The reservation advances the account version even if the write is cancelled.

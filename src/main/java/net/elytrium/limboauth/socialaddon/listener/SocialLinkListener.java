@@ -24,14 +24,16 @@ import com.velocitypowered.api.proxy.Player;
 import java.sql.SQLException;
 import java.util.EnumSet;
 import java.util.Locale;
-import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.function.LongSupplier;
 import net.elytrium.limboauth.socialaddon.SocialLinkMenu;
+import net.elytrium.limboauth.socialaddon.listener.SocialMenuCache.Lookup;
+import net.elytrium.limboauth.socialaddon.listener.SocialMenuCache.Request;
 import net.elytrium.limboauth.socialaddon.model.SocialPlayer;
+import net.elytrium.limboauth.socialaddon.model.SocialPlayer.DatabaseField;
 import net.elytrium.limboauth.thirdparty.com.j256.ormlite.dao.Dao;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
@@ -40,26 +42,25 @@ import org.slf4j.Logger;
 /** Shows account links only after authentication and the first real server connection. */
 public final class SocialLinkListener {
 
-  private static final long CONTACT_WAIT_NANOS = TimeUnit.MINUTES.toNanos(2);
   private final Dao<SocialPlayer, String> players;
   private final SocialLinkMenu menu;
   private final Logger logger;
-  private final Map<Player, Invitation> greeted = new ConcurrentHashMap<>();
-  private final Map<Player, Invitation> pending = new ConcurrentHashMap<>();
-  private final LongSupplier clock;
-  private volatile boolean stopped;
+  private final SocialMenuCache cache;
+  private final Executor executor;
 
-  public SocialLinkListener(Dao<SocialPlayer, String> players, SocialLinkMenu menu, Logger logger, LongSupplier clock) {
+  public SocialLinkListener(final Dao<SocialPlayer, String> players, final SocialLinkMenu menu, final Logger logger,
+                            final LongSupplier clock, final Executor executor) {
     this.players = players;
     this.menu = menu;
     this.logger = logger;
-    this.clock = clock;
+    this.cache = new SocialMenuCacheImplementation(clock);
+    this.executor = executor;
   }
 
   @Subscribe
   public void onServerConnected(final ServerPostConnectEvent event) {
-    if (event.getPreviousServer() == null) {
-      this.queue(event.getPlayer(), Optional.empty());
+    if (event.getPreviousServer() == null && event.getPlayer().isActive()) {
+      this.cache.greet(event.getPlayer());
     }
   }
 
@@ -68,86 +69,95 @@ public final class SocialLinkListener {
       player.sendMessage(Component.text("Завершите вход на сервер и повторите команду.", NamedTextColor.YELLOW));
       return;
     }
-    this.queue(player, Optional.of(alias));
+    if (player.isActive()) {
+      this.cache.request(player, Optional.of(alias)).ifPresent(lookup -> {
+        if (lookup.cached().isPresent()) {
+          this.invite(lookup);
+        } else {
+          this.schedule(lookup);
+        }
+      });
+    }
   }
 
-  private synchronized void queue(final Player player, final Optional<String> alias) {
-    if (this.stopped || !player.isActive() || (alias.isEmpty() && this.greeted.containsKey(player))) {
-      return;
+  private void schedule(final Lookup lookup) {
+    try {
+      this.executor.execute(() -> this.invite(lookup));
+    } catch (RejectedExecutionException busy) {
+      this.cache.reject(lookup).ifPresent(request -> this.send(lookup.player(), request, Optional.empty()));
     }
-    // A command supersedes any pending greeting or earlier command. Only the scheduled worker reads the database.
-    final var invitation = new Invitation(this.clock.getAsLong() + CONTACT_WAIT_NANOS, alias);
-    this.greeted.put(player, invitation);
-    this.pending.put(player, invitation);
   }
 
   public void retryPending() {
-    this.pending.forEach(this::invite);
+    for (final var player : this.cache.waiting()) {
+      if (!player.isActive()) {
+        this.cache.disconnect(player);
+      } else if (this.menu.ready(player) && this.menu.isAnnouncementAvailable()) {
+        this.cache.request(player, Optional.empty()).ifPresent(this::invite);
+      }
+    }
   }
 
-  private void invite(Player player, Invitation invitation) {
-    if (!this.isCurrent(player, invitation)) {
-      this.pending.remove(player, invitation);
-      return;
-    }
-    if (invitation.alias.isEmpty() && (!this.menu.ready(player) || !this.menu.isAnnouncementAvailable())) {
-      return;
-    }
-    if (!this.pending.remove(player, invitation)) {
-      return;
-    }
+  private void invite(final Lookup lookup) {
     try {
-      SocialPlayer social = this.players.queryForId(player.getUsername().toLowerCase(Locale.ROOT));
-      Set<SocialPlayer.DatabaseField> linkedServices = EnumSet.noneOf(SocialPlayer.DatabaseField.class);
+      if (!this.cache.current(lookup)) {
+        return;
+      }
+      final var player = lookup.player();
+      if (!player.isActive()) {
+        this.cache.disconnect(player);
+        return;
+      }
+      final var result = lookup.cached().or(() -> this.readLinks(player));
+      this.cache.take(lookup, result).ifPresent(request -> this.send(player, request, result));
+    } finally {
+      this.cache.finish(lookup).ifPresent(this::schedule);
+    }
+  }
+
+  private Optional<Set<DatabaseField>> readLinks(final Player player) {
+    try {
+      final var social = this.players.queryForId(player.getUsername().toLowerCase(Locale.ROOT));
+      final var linked = EnumSet.noneOf(DatabaseField.class);
       if (social != null) {
-        for (SocialPlayer.DatabaseField field : SocialPlayer.DatabaseField.values()) {
+        for (final var field : DatabaseField.values()) {
           if (field.getIdFor(social) != null) {
-            linkedServices.add(field);
+            linked.add(field);
           }
         }
       }
-      if (!this.isCurrent(player, invitation)) {
-        return;
-      }
-      if (invitation.alias.isPresent()) {
-        player.sendMessage(this.menu.usage(player, invitation.alias.get(), linkedServices));
-      } else {
-        this.menu.announcement(player, linkedServices).ifPresent(player::sendMessage);
-      }
-    } catch (SQLException error) {
-      this.logger.warn("Could not read social links for the account invitation", error);
-      if (invitation.alias.isPresent() && this.isCurrent(player, invitation)) {
-        player.sendMessage(Component.text("Не удалось проверить привязки. Повторите команду позже.", NamedTextColor.RED));
-      }
+      return Optional.of(Set.copyOf(linked));
+    } catch (SQLException | RuntimeException error) {
+      this.logger.warn("Could not read social links for the account invitation reason={}", error.getClass().getSimpleName());
+      return Optional.empty();
     }
   }
 
-  private boolean isCurrent(Player player, Invitation invitation) {
-    // Identity prevents an old database response from greeting a later login with the same deadline.
-    return !this.stopped && player.isActive() && this.greeted.get(player) == invitation
-        && this.clock.getAsLong() < invitation.deadline;
+  private void send(final Player player, final Request request, final Optional<Set<DatabaseField>> result) {
+    if (!player.isActive() || !this.menu.ready(player)) {
+      return;
+    }
+    if (result.isEmpty()) {
+      if (request.alias().isPresent()) {
+        player.sendMessage(Component.text("Не удалось проверить привязки. Повторите команду позже.", NamedTextColor.RED));
+      }
+    } else if (request.alias().isPresent()) {
+      player.sendMessage(this.menu.usage(player, request.alias().get(), result.get()));
+    } else {
+      this.menu.announcement(player, result.get()).ifPresent(player::sendMessage);
+    }
+  }
+
+  public void invalidate(final Player player) {
+    this.cache.invalidate(player);
   }
 
   @Subscribe
-  public synchronized void onDisconnect(DisconnectEvent event) {
-    this.greeted.remove(event.getPlayer());
-    this.pending.remove(event.getPlayer());
+  public void onDisconnect(final DisconnectEvent event) {
+    this.cache.disconnect(event.getPlayer());
   }
 
-  public synchronized void stop() {
-    this.stopped = true;
-    this.pending.clear();
-    this.greeted.clear();
-  }
-
-  private static final class Invitation {
-
-    private final long deadline;
-    private final Optional<String> alias;
-
-    private Invitation(final long deadline, final Optional<String> alias) {
-      this.deadline = deadline;
-      this.alias = alias;
-    }
+  public void stop() {
+    this.cache.close();
   }
 }
