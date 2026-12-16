@@ -72,6 +72,10 @@ final class DiscordState {
   }
 
   void save(Path file) throws IOException {
+    write(file, this);
+  }
+
+  static void write(Path file, Object state) throws IOException {
     Path directory = file.toAbsolutePath().getParent();
     if (directory == null) {
       throw new IOException("Expected a file for the Discord state");
@@ -80,7 +84,7 @@ final class DiscordState {
     Path temporary = Files.createTempFile(directory, "discord-state-", ".tmp");
     try {
       try (var writer = Files.newBufferedWriter(temporary)) {
-        JSON.toJson(this, writer);
+        JSON.toJson(state, writer);
       }
       Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
     } finally {

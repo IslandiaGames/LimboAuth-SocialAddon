@@ -55,6 +55,7 @@ final class DiscordGuildSync implements AutoCloseable {
   private final BiFunction<String, Object, JsonObject> post;
   private final Path file;
   private final DiscordProfiles profiles;
+  private final DiscordVoiceRooms rooms;
   private final AtomicBoolean requested = new AtomicBoolean(true);
   private final AtomicLong generation = new AtomicLong();
   private volatile JDA attached;
@@ -66,6 +67,7 @@ final class DiscordGuildSync implements AutoCloseable {
     this.socials = socials;
     this.post = post;
     this.file = file;
+    this.rooms = new DiscordVoiceRooms(connection, file.resolveSibling("discord-voice-rooms.json"));
     this.profiles = new DiscordProfiles(socials, post, () -> this.requested.set(true));
   }
 
@@ -90,6 +92,10 @@ final class DiscordGuildSync implements AutoCloseable {
     return DiscordAssignments.roles(guild);
   }
 
+  List<DiscordVoiceRooms.Option> voiceChannels(String guildId) {
+    return this.rooms.channels(guildId);
+  }
+
   private Map<String, Link> links() throws SQLException {
     var builder = this.socials.queryBuilder().selectColumns(SocialPlayer.LOWERCASE_NICKNAME_FIELD, SocialPlayer.DISCORD_DB_FIELD);
     builder.where().isNotNull(SocialPlayer.DISCORD_DB_FIELD);
@@ -112,12 +118,13 @@ final class DiscordGuildSync implements AutoCloseable {
       }
       if (client != this.attached) {
         if (this.attached != null) {
-          this.attached.removeEventListener(this.profiles);
+          this.attached.removeEventListener(this.profiles, this.rooms, this.rooms.commands());
         }
-        client.addEventListener(this.profiles);
+        client.addEventListener(this.profiles, this.rooms, this.rooms.commands());
         this.attached = client;
         this.requested.set(true);
       }
+      this.rooms.maintain();
       if (!this.requested.getAndSet(false) && System.nanoTime() - this.next < 0) {
         return;
       }
@@ -139,7 +146,8 @@ final class DiscordGuildSync implements AutoCloseable {
 
   private void synchronize(JDA client, long revision) throws SQLException, IOException {
     var links = this.links();
-    var snapshot = DiscordSnapshot.parse(this.post.apply("discord/sync", Map.of("links", links.values())), links);
+    var response = this.post.apply("discord/sync", Map.of("links", links.values()));
+    var snapshot = DiscordSnapshot.parse(response, links);
     if (!this.current(client, revision)) {
       return;
     }
@@ -147,6 +155,7 @@ final class DiscordGuildSync implements AutoCloseable {
     state.accept(snapshot);
     this.profiles.select(snapshot.guildId());
     state.save(this.file);
+    this.rooms.select(snapshot.guildId(), response);
     boolean failed = false;
     for (String id : state.guildIds()) {
       if (!this.current(client, revision)) {
@@ -159,7 +168,9 @@ final class DiscordGuildSync implements AutoCloseable {
       }
       boolean registered = true;
       try {
-        this.profiles.register(guild);
+        var commands = DiscordAssignments.await(guild.retrieveCommands());
+        this.profiles.register(guild, commands);
+        DiscordRoomCommands.register(guild, commands, this.rooms.enabled(id));
       } catch (RuntimeException error) {
         registered = false;
         failed = true;
@@ -220,9 +231,10 @@ final class DiscordGuildSync implements AutoCloseable {
   @Override
   public void close() {
     this.worker.shutdownNow();
+    this.rooms.close();
     this.profiles.close();
     if (this.attached != null) {
-      this.attached.removeEventListener(this.profiles);
+      this.attached.removeEventListener(this.profiles, this.rooms, this.rooms.commands());
     }
   }
 }

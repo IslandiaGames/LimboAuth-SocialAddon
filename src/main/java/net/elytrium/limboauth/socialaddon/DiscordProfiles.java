@@ -22,6 +22,7 @@ import static net.elytrium.limboauth.socialaddon.DiscordSnapshot.string;
 
 import com.google.gson.JsonObject;
 import java.sql.SQLException;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
@@ -62,8 +63,8 @@ final class DiscordProfiles extends ListenerAdapter implements AutoCloseable {
     this.guildId = guildId;
   }
 
-  void register(Guild guild) {
-    var existing = await(guild.retrieveCommands()).stream().filter(command -> command.getType() == Command.Type.USER
+  void register(Guild guild, List<Command> commands) {
+    var existing = commands.stream().filter(command -> command.getType() == Command.Type.USER
         && NAME.equals(command.getName())).findFirst();
     if (this.guildId.equals(guild.getId())) {
       if (existing.isEmpty()) {

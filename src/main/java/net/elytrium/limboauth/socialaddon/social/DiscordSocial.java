@@ -106,15 +106,15 @@ public class DiscordSocial extends AbstractSocial {
     try {
       JDABuilder jdaBuilder;
       if (this.memberCache) {
-        jdaBuilder = JDABuilder.create(this.token, GatewayIntent.DIRECT_MESSAGES, GatewayIntent.GUILD_MEMBERS);
+        jdaBuilder = JDABuilder.create(this.token, GatewayIntent.DIRECT_MESSAGES, GatewayIntent.GUILD_VOICE_STATES, GatewayIntent.GUILD_MEMBERS);
       } else {
-        jdaBuilder = JDABuilder.create(this.token, GatewayIntent.DIRECT_MESSAGES);
+        jdaBuilder = JDABuilder.create(this.token, GatewayIntent.DIRECT_MESSAGES, GatewayIntent.GUILD_VOICE_STATES);
       }
 
       CountDownLatch ready = new CountDownLatch(1);
       ListenerAdapter connection = connectionListener(ready, this::disableMemberCache);
       this.jda = jdaBuilder.addEventListeners(connection)
-          .disableCache(CacheFlag.ACTIVITY, CacheFlag.VOICE_STATE, CacheFlag.EMOTE, CacheFlag.CLIENT_STATUS, CacheFlag.ONLINE_STATUS)
+          .disableCache(CacheFlag.ACTIVITY, CacheFlag.EMOTE, CacheFlag.CLIENT_STATUS, CacheFlag.ONLINE_STATUS)
           .setActivity(this.activityEnabled ? Activity.of(this.activityType, this.activityName, this.activityUrl) : null)
           .setHttpClientBuilder(new OkHttpClient.Builder().connectTimeout(5, TimeUnit.SECONDS)
               .readTimeout(15, TimeUnit.SECONDS).callTimeout(20, TimeUnit.SECONDS))

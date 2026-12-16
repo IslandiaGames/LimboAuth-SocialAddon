@@ -187,11 +187,12 @@ public final class GameIdentity implements AutoCloseable {
   }
 
   private Object execute(String path, JsonObject body) throws SQLException {
-    if ("/v1/discord/roles".equals(path)) {
+    if ("/v1/discord/roles".equals(path) || "/v1/discord/voice-channels".equals(path)) {
       if (this.discord == null) {
         throw new IllegalStateException("Discord is disabled");
       }
-      return this.discord.roles(DiscordSnapshot.id(body.get("guildId")));
+      String guildId = DiscordSnapshot.id(body.get("guildId"));
+      return "/v1/discord/roles".equals(path) ? this.discord.roles(guildId) : this.discord.voiceChannels(guildId);
     }
     if ("/v1/discord/refresh".equals(path)) {
       this.refreshDiscord();
