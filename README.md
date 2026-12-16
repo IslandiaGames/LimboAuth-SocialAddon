@@ -1,7 +1,7 @@
 # Islandia SocialAddon
 
 Fork of Elytrium LimboAuth SocialAddon, based on commit
-`1bd5d1a332f4ffc42bc1c84299e4c00cbab7093d`. Version: `1.0.11-islandia.13`.
+`1bd5d1a332f4ffc42bc1c84299e4c00cbab7093d`. Version: `1.0.11-islandia.14`.
 
 ## Build and verification
 
@@ -35,8 +35,11 @@ Discord is blue (`&9`), and VK is dark aqua (`&3`). The commands `/addtg`,
 
 With shared identity the proxy waits for an approved and consumed login. A fresh
 password and any required second factor permit in-game linking for five minutes.
-A cached login or a missing proof keeps the bot-command flow. Personal links
-expire with that window. Reissuing a provider link or disconnecting cancels
+Discord can also start from a cached or trusted login when Staff can send a
+single-use confirmation to an existing email or Telegram account. Confirm the
+account pair there before approving it in Minecraft. A second factor verified
+during this login needs no further email or Telegram confirmation. Other
+providers keep their existing requirements. Personal links expire with that window. Reissuing a provider link or disconnecting cancels
 the previous request. Keep the addresses private.
 
 - Telegram receives a `start` token when the user starts the bot. VK receives a
@@ -190,7 +193,7 @@ The existing mock tests do not establish an end-to-end login latency improvement
 
 Build the fork with the pinned wrapper using JDK 21:
 `bash gradlew test check shadowJar`. Copy
-`build/libs/LimboAuth-SocialAddon-1.0.11-islandia.13.jar` into the disposable Velocity
+`build/libs/LimboAuth-SocialAddon-1.0.11-islandia.14.jar` into the disposable Velocity
 template's `plugins` directory, together with the matching SocialAddon config.
 The selector checks the actual plugin ID/version before removing previous copies.
 Changing source/version files alone does not update the deployed plugin. A

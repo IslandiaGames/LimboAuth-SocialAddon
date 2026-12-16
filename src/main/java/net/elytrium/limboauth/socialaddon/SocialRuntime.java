@@ -144,9 +144,9 @@ final class SocialRuntime {
     return this.enabled && this.started ? (this.isAvailable() ? "available" : "unavailable") : this.state;
   }
 
-  void execute(Consumer<AbstractSocial> action) {
+  boolean execute(Consumer<AbstractSocial> action) {
     if (!this.isAvailable()) {
-      return;
+      return false;
     }
     long deadline = this.clock.getAsLong() + TimeUnit.SECONDS.toNanos(30);
     try {
@@ -159,10 +159,12 @@ final class SocialRuntime {
           }
         }
       });
+      return true;
     } catch (RejectedExecutionException error) {
       if (!this.closed) {
         this.logger.warn("Social provider {} message queue is full", this.name);
       }
+      return false;
     }
   }
 

@@ -26,6 +26,7 @@ import com.velocitypowered.api.proxy.Player;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
+import java.util.OptionalLong;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
@@ -47,7 +48,7 @@ class SocialLinkCacheTest {
   @BeforeEach
   void admit_owner() {
     when(this.clock.instant()).thenReturn(LOGGED_IN);
-    this.cache.admit(this.owner, true, true);
+    this.cache.admit(this.owner, true, true, OptionalLong.empty());
   }
 
   @Test
@@ -79,7 +80,7 @@ class SocialLinkCacheTest {
     assertThatIllegalArgumentException().isThrownBy(() -> this.cache.decideBot(pending.token(), DatabaseField.TELEGRAM_ID, 37, true));
     when(this.clock.instant()).thenReturn(LOGGED_IN.plusSeconds(299));
     final String token = this.cache.issue(this.owner, DatabaseField.DISCORD_ID).orElseThrow();
-    assertThat(this.cache.previewDiscord(token)).isEqualTo("Fixture");
+    assertThat(this.cache.previewDiscord(token).player()).isSameAs(this.owner);
     final var sent = this.cache.reserve(token, this.discord);
     when(this.clock.instant()).thenReturn(LOGGED_IN.plusSeconds(300));
     assertThatIllegalArgumentException().isThrownBy(() -> this.cache.decideGame(sent.token(), this.owner));
@@ -91,7 +92,7 @@ class SocialLinkCacheTest {
     final var token = this.cache.issue(this.owner, DatabaseField.DISCORD_ID).orElseThrow();
     final var sent = this.cache.reserve(token, this.discord);
     final var other = player(this.owner.getUniqueId());
-    this.cache.admit(other, true, false);
+    this.cache.admit(other, true, false, OptionalLong.empty());
     this.cache.disconnect(this.owner);
     assertThat(this.cache.current(sent.session())).isFalse();
     assertThatIllegalArgumentException().isThrownBy(() -> this.cache.decideGame(sent.token(), other));
@@ -99,10 +100,38 @@ class SocialLinkCacheTest {
     assertThat(this.cache.issue(other, DatabaseField.TELEGRAM_ID)).isPresent();
     this.cache.restrict(other.getUniqueId());
     assertThat(this.cache.issue(other, DatabaseField.TELEGRAM_ID)).isEmpty();
-    this.cache.admit(other, false, true);
+    this.cache.admit(other, false, true, OptionalLong.empty());
     assertThat(this.cache.issue(other, DatabaseField.DISCORD_ID)).isEmpty();
     this.cache.disconnect(other);
     assertThat(this.cache.admitted(other)).isFalse();
+  }
+
+  @Test
+  void discord_approval_matches_the_session_version_and_still_requires_single_use_game_consent() {
+    final var version = OptionalLong.of(7L);
+    this.cache.admit(this.owner, false, true, version);
+    final var token = this.cache.issue(this.owner, DatabaseField.DISCORD_ID).orElseThrow();
+    assertThat(this.cache.previewDiscord(token).approvalVersion()).isEqualTo(version);
+    assertThatIllegalArgumentException().isThrownBy(() -> this.cache.reserve(token, this.discord));
+    assertThatIllegalArgumentException().isThrownBy(() -> this.cache.reserve(token, this.discord, OptionalLong.of(6L)));
+    final var pending = this.cache.reserve(token, this.discord, version);
+    assertThatIllegalArgumentException().isThrownBy(() -> this.cache.reserve(token, this.discord, version));
+    assertThat(this.cache.decideGame(pending.token(), this.owner)).isEqualTo(pending);
+    assertThatIllegalArgumentException().isThrownBy(() -> this.cache.decideGame(pending.token(), this.owner));
+  }
+
+  @Test
+  void approval_does_not_extend_the_login_window_or_survive_a_change_to_account_security() {
+    final var version = OptionalLong.of(0L);
+    this.cache.admit(this.owner, false, true, version);
+    final var previous = this.cache.issue(this.owner, DatabaseField.DISCORD_ID).orElseThrow();
+    this.cache.restrict(this.owner.getUniqueId());
+    assertThatIllegalArgumentException().isThrownBy(() -> this.cache.reserve(previous, this.discord, version));
+    this.cache.admit(this.owner, false, true, version);
+    when(this.clock.instant()).thenReturn(LOGGED_IN.plusSeconds(299));
+    final var token = this.cache.issue(this.owner, DatabaseField.DISCORD_ID).orElseThrow();
+    when(this.clock.instant()).thenReturn(LOGGED_IN.plusSeconds(300));
+    assertThatIllegalArgumentException().isThrownBy(() -> this.cache.reserve(token, this.discord, version));
   }
 
   @Test

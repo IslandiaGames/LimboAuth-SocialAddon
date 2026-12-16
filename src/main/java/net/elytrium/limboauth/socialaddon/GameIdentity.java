@@ -42,6 +42,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -206,15 +207,20 @@ public final class GameIdentity implements AutoCloseable {
 
   private Object execute(String path, JsonObject body) throws SQLException {
     if ("/v1/discord/link-preview".equals(path)) {
-      final String nickname = this.linkCache.previewDiscord(DiscordSnapshot.string(body.get("token")));
+      final var session = this.linkCache.previewDiscord(DiscordSnapshot.string(body.get("token")));
+      final String nickname = session.player().getUsername();
       final String clientId = this.addon.getSocialManager().discord().oauthClient().orElseThrow(IllegalArgumentException::new);
+      if (session.approvalVersion().isPresent()) {
+        return Map.of("nickname", nickname, "clientId", clientId, "gameId", session.id(), "approvalVersion", session.approvalVersion().getAsLong());
+      }
       return Map.of("nickname", nickname, "clientId", clientId);
     }
     if ("/v1/discord/link".equals(path)) {
       final String token = DiscordSnapshot.string(body.get("token"));
       final String id = DiscordSnapshot.id(body.get("discordId"));
       final String username = DiscordSnapshot.string(body.get("username"));
-      return Map.of("nickname", this.gameLinks.discord(token, id, username));
+      final var approved = body.has("approvalVersion") ? OptionalLong.of(body.get("approvalVersion").getAsLong()) : OptionalLong.empty();
+      return Map.of("nickname", this.gameLinks.discord(token, id, username, approved));
     }
     if ("/v1/discord/roles".equals(path) || "/v1/discord/voice-channels".equals(path)) {
       if (this.discord == null) {
@@ -293,6 +299,14 @@ public final class GameIdentity implements AutoCloseable {
       throw new IllegalArgumentException();
     }
     switch (path) {
+      case "/v1/discord/link-telegram" -> {
+        final var session = this.linkCache.previewDiscord(DiscordSnapshot.string(body.get("token")));
+        if (!session.id().toString().equalsIgnoreCase(player.getUuid()) || session.approvalVersion().isEmpty()) {
+          throw new IllegalArgumentException("Unexpected Telegram confirmation");
+        }
+        return social != null && social.getTelegramID() != null
+            && this.addon.getSocialManager().sendTelegram(social.getTelegramID(), DiscordSnapshot.string(body.get("message")));
+      }
       case "/v1/notify" -> {
         if (!hasSocial(social)) {
           throw new IllegalArgumentException("No linked social channel");
@@ -411,7 +425,11 @@ public final class GameIdentity implements AutoCloseable {
       throw new IllegalArgumentException("Social binding unavailable");
     }
     final long started = System.nanoTime();
-    final var lease = this.post("channel-changing", Map.of("id", session.id(), "field", contact.field().name()));
+    final var change = new JsonObject();
+    change.addProperty("id", session.id().toString());
+    change.addProperty("field", contact.field().name());
+    session.approvalVersion().ifPresent(version -> change.addProperty("approvalVersion", version));
+    final var lease = this.post("channel-changing", change);
     final var value = lease.get("operation");
     if (value == null || !value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString()) {
       throw new IllegalArgumentException("No channel reservation");
@@ -484,7 +502,7 @@ public final class GameIdentity implements AutoCloseable {
       }
       return this.post("start", Map.of("id", player.getUniqueId(), "nickname", player.getUsername(),
           "ip", player.getRemoteAddress().getAddress().getHostAddress(), "protectedAccount", social != null && social.isTotpEnabled(),
-          "hasSocial", hasSocial(social), "passwordChecked", passwordChecked));
+          "hasSocial", hasSocial(social), "hasTelegram", social != null && social.getTelegramID() != null, "passwordChecked", passwordChecked));
     } catch (SQLException failure) {
       throw new IllegalStateException("Cannot load social protection", failure);
     }

@@ -26,6 +26,7 @@ import java.util.Base64;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.UUID;
 import net.elytrium.limboauth.socialaddon.model.SocialPlayer.DatabaseField;
 
@@ -81,12 +82,12 @@ final class SocialLinkCacheImplementation implements SocialLinkCache {
   }
 
   @Override
-  public synchronized void admit(final Player player, final boolean allowed, final boolean discordEnabled) {
+  public synchronized void admit(final Player player, final boolean allowed, final boolean discordEnabled, final OptionalLong approvalVersion) {
     if (this.closed || !player.isActive()) {
       return;
     }
-    final Instant expires = allowed ? this.clock.instant().plus(FRESHNESS) : Instant.MIN;
-    final var session = new Session(player, player.getUniqueId(), expires, discordEnabled);
+    final Instant expires = allowed || discordEnabled && approvalVersion.isPresent() ? this.clock.instant().plus(FRESHNESS) : Instant.MIN;
+    final var session = new Session(player, player.getUniqueId(), expires, discordEnabled, approvalVersion);
     this.clear(session.id());
     this.connections.put(session.id(), session);
   }
@@ -101,7 +102,7 @@ final class SocialLinkCacheImplementation implements SocialLinkCache {
   public synchronized Optional<String> issue(final Player player, final DatabaseField field) {
     final var session = this.connections.get(player.getUniqueId());
     if (session == null || session.player() != player || !this.current(session)
-        || field == DatabaseField.DISCORD_ID && !session.discordEnabled()) {
+        || (field == DatabaseField.DISCORD_ID ? !session.discordEnabled() : session.approvalVersion().isPresent())) {
       return Optional.empty();
     }
     final var slot = new Slot(session.id(), field);
@@ -113,8 +114,8 @@ final class SocialLinkCacheImplementation implements SocialLinkCache {
   }
 
   @Override
-  public synchronized String previewDiscord(final String token) {
-    return this.invitation(token, DatabaseField.DISCORD_ID).session().player().getUsername();
+  public synchronized Session previewDiscord(final String token) {
+    return this.invitation(token, DatabaseField.DISCORD_ID).session();
   }
 
   private Invitation invitation(final String token, final DatabaseField field) {
@@ -126,8 +127,12 @@ final class SocialLinkCacheImplementation implements SocialLinkCache {
   }
 
   @Override
-  public synchronized Request reserve(final String token, final Contact contact) {
+  public synchronized Request reserve(final String token, final Contact contact, final OptionalLong approvedVersion) {
     final var invite = this.invitation(token, contact.field());
+    // The authenticated bridge reports approval only after the existing account channel has confirmed this pair.
+    if (!invite.session().approvalVersion().equals(approvedVersion)) {
+      throw new IllegalArgumentException("Discord confirmation required");
+    }
     this.invites.remove(token);
     final var request = new Request(invite.session(), contact, this.credential());
     this.credentials.put(new Slot(invite.session().id(), contact.field()), request.token());
@@ -173,7 +178,7 @@ final class SocialLinkCacheImplementation implements SocialLinkCache {
   @Override
   public synchronized void restrict(final UUID id) {
     this.clear(id);
-    this.connections.computeIfPresent(id, (key, session) -> new Session(session.player(), key, Instant.MIN, false));
+    this.connections.computeIfPresent(id, (key, session) -> new Session(session.player(), key, Instant.MIN, false, OptionalLong.empty()));
   }
 
   @Override

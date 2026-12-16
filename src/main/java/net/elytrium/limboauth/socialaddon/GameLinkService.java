@@ -21,6 +21,7 @@ import com.velocitypowered.api.proxy.Player;
 import java.sql.SQLException;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import net.elytrium.limboauth.socialaddon.model.SocialPlayer.DatabaseField;
@@ -74,12 +75,12 @@ final class GameLinkService {
     return prefix.isEmpty() ? Optional.empty() : this.cache.issue(player, provider).map(token -> prefix + token);
   }
 
-  String discord(final String token, final String discordId, final String username) {
+  String discord(final String token, final String discordId, final String username, final OptionalLong approvedVersion) {
     if (!discordId.matches("[1-9][0-9]{0,18}") || !username.matches("[a-zA-Z0-9_.]{2,32}")) {
       throw new IllegalArgumentException("Invalid Discord user");
     }
     final var contact = new SocialLinkCache.Contact(DatabaseField.DISCORD_ID, Long.parseLong(discordId), username);
-    final var request = this.cache.reserve(token, contact);
+    final var request = this.cache.reserve(token, contact, approvedVersion);
     this.askPlayer(request);
     return request.session().player().getUsername();
   }
