@@ -265,8 +265,7 @@ final class DiscordVoiceRooms extends ListenerAdapter implements AutoCloseable {
     try {
       if (this.waiting(guild, member, expected)) {
         var move = guild.moveVoiceMember(member, destination);
-        move.addCheck(() -> this.waiting(guild, member, expected));
-        await(move);
+        await(move.addCheck(() -> this.waiting(guild, member, expected)));
         this.moving.put(destination.getId(), System.nanoTime() + GATEWAY_DELAY);
         return;
       }
@@ -283,9 +282,9 @@ final class DiscordVoiceRooms extends ListenerAdapter implements AutoCloseable {
     // Copy explicit restrictions too, including those for members who are not currently cached.
     for (var override : source.getPermissionOverrides()) {
       if (override.isMemberOverride()) {
-        action.addMemberPermissionOverride(override.getIdLong(), override.getAllowedRaw(), override.getDeniedRaw());
+        action = action.addMemberPermissionOverride(override.getIdLong(), override.getAllowedRaw(), override.getDeniedRaw());
       } else {
-        action.addRolePermissionOverride(override.getIdLong(), override.getAllowedRaw(), override.getDeniedRaw());
+        action = action.addRolePermissionOverride(override.getIdLong(), override.getAllowedRaw(), override.getDeniedRaw());
       }
     }
     action.addCheck(() -> this.waiting(guild, member, expected));
@@ -392,9 +391,8 @@ final class DiscordVoiceRooms extends ListenerAdapter implements AutoCloseable {
       return "Выберите другого участника своей комнаты.";
     }
     var kick = guild.kickVoiceMember(target);
-    kick.addCheck(() -> this.ownerPresent(request) && guild.getMemberById(request.targetId()) == target
-        && present(target, request.channelId()) && !target.hasPermission(Permission.ADMINISTRATOR));
-    await(kick);
+    await(kick.addCheck(() -> this.ownerPresent(request) && guild.getMemberById(request.targetId()) == target
+        && present(target, request.channelId()) && !target.hasPermission(Permission.ADMINISTRATOR)));
     return "Участник отключён от комнаты.";
   }
 

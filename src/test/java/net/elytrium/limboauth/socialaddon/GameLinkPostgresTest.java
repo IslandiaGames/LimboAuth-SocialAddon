@@ -36,6 +36,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -144,8 +145,8 @@ class GameLinkPostgresTest {
       }
       final var prompt = ArgumentCaptor.forClass(Component.class);
       verify(owner).sendMessage(prompt.capture());
-      final var confirm = prompt.getValue().children().stream().filter(child -> child.clickEvent() != null).findFirst().orElseThrow();
-      bridge.decideLink(owner, confirm.clickEvent().value().split(" ")[2], true);
+      final var confirm = prompt.getValue().children().stream().map(Component::clickEvent).filter(Objects::nonNull).findFirst().orElseThrow();
+      bridge.decideLink(owner, confirm.value().split(" ")[2], true);
       verify(owner, timeout(5000).times(2)).sendMessage(any(Component.class));
       if (reservation == Reservation.OCCUPIED) {
         assertThat(calls).isEmpty();

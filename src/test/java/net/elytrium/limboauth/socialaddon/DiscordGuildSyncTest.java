@@ -151,7 +151,6 @@ class DiscordGuildSyncTest {
   void grants_staff_roles_only_by_privilege_and_revokes_bot_grants_when_the_rule_changes() {
     var admin = role("20");
     var guild = guildWithPlayer(admin);
-    var user = guild.getMemberById(USER_ID);
     when(guild.getSelfMember().canInteract(admin)).thenReturn(true);
     when(admin.getPermissionsRaw()).thenReturn(Permission.ADMINISTRATOR.getRawValue());
     var body = json(VALID);
@@ -162,6 +161,7 @@ class DiscordGuildSyncTest {
     body.add("privilegeRoleIds", JsonParser.parseString("[\"20\"]"));
     var snapshot = DiscordSnapshot.parse(body, LINKS);
     var request = completed();
+    var user = guild.getMemberById(USER_ID);
     when(guild.addRoleToMember(user, admin)).thenReturn(request);
     var grant = DiscordAssignments.prepare(guild, tracked, snapshot).get(0);
     assertThat(grant.apply(() -> true)).isTrue();

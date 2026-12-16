@@ -31,6 +31,7 @@ import com.velocitypowered.api.proxy.Player;
 import java.time.Clock;
 import java.util.ArrayDeque;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import net.elytrium.limboauth.socialaddon.model.SocialPlayer.DatabaseField;
@@ -88,8 +89,8 @@ class GameLinkServiceTest {
     verify(this.commit, never()).bind(any());
     final var prompt = ArgumentCaptor.forClass(Component.class);
     verify(this.owner).sendMessage(prompt.capture());
-    final var confirm = prompt.getValue().children().stream().filter(child -> child.clickEvent() != null).findFirst().orElseThrow();
-    final String command = confirm.clickEvent().value();
+    final var confirm = prompt.getValue().children().stream().map(Component::clickEvent).filter(Objects::nonNull).findFirst().orElseThrow();
+    final String command = confirm.value();
     assertThat(command).startsWith("/addsocial accept ").doesNotContain(token);
     this.service.decideGame(this.owner, command.split(" ")[2], true);
     this.service.decideGame(this.owner, command.split(" ")[2], true);

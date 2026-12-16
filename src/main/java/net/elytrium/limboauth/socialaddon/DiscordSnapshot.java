@@ -37,7 +37,7 @@ record DiscordSnapshot(String guildId, long version, Set<String> roleIds, Set<St
     if (number == null || !number.isJsonPrimitive() || !number.getAsJsonPrimitive().isNumber() || !number.getAsString().matches("[0-9]+")) {
       throw new IllegalArgumentException("Invalid Discord version");
     }
-    long version = Long.parseLong(number.getAsString());
+    final long version = Long.parseLong(number.getAsString());
     var roles = roles(body.get("roleIds"));
     // Older Staff versions do not identify the rule type and cannot authorize privileged grants.
     Set<String> privileges = body.has("privilegeRoleIds") ? roles(body.get("privilegeRoleIds")) : Set.of();

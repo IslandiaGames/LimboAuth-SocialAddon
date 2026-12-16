@@ -57,8 +57,8 @@ class BotLinkTest {
     final var vk = new VKSocial(this.messages, mock(SocialButtonListener.class), this.links);
     when(this.links.receive(DatabaseField.VK_ID, 73L, "", TOKEN)).thenReturn(true);
     final var update = JsonParser.parseString("""
-        {"message":{"from_id":73,"peer_id":2000001000,"text":"Начать","ref":"%s"}}
-        """.formatted(TOKEN)).getAsJsonObject();
+        {"message":{"from_id":73,"peer_id":2000001000,"text":"Начать","ref":"{token}"}}
+        """.replace("{token}", TOKEN)).getAsJsonObject();
     vk.onMessageNew(update);
     verifyNoInteractions(this.links, this.messages);
     update.getAsJsonObject("message").addProperty("peer_id", 73L);
@@ -77,8 +77,8 @@ class BotLinkTest {
     when(this.links.receive(DatabaseField.TELEGRAM_ID, 73L, "fixture", TOKEN)).thenReturn(true);
     final var update = new ObjectMapper().readValue("""
         {"update_id":114,"message":{"message_id":57,"chat":{"type":"private","id":74},
-          "from":{"id":73,"is_bot":false,"username":"fixture","first_name":"Fixture"},"text":"/start %s"}}
-        """.formatted(TOKEN), Update.class);
+          "from":{"id":73,"is_bot":false,"username":"fixture","first_name":"Fixture"},"text":"/start {token}"}}
+        """.replace("{token}", TOKEN), Update.class);
     telegram.onUpdate(update);
     verifyNoInteractions(this.links, this.messages);
     update.getMessage().getChat().setId(73L);
