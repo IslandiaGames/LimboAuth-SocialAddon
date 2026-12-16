@@ -33,6 +33,7 @@ import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.UUID;
 import net.elytrium.limboauth.socialaddon.model.SocialPlayer.DatabaseField;
 import net.elytrium.limboauth.socialaddon.social.AbstractSocial.ButtonItem;
@@ -59,7 +60,7 @@ class GameLinkServiceTest {
     when(this.owner.getUniqueId()).thenReturn(UUID.randomUUID());
     when(this.owner.isActive()).thenReturn(true);
     when(this.messages.discord()).thenReturn(this.discord);
-    this.cache.admit(this.owner, true, true);
+    this.cache.admit(this.owner, true, true, OptionalLong.empty());
   }
 
   @Test
@@ -115,10 +116,10 @@ class GameLinkServiceTest {
   @Test
   void discord_rejects_control_characters_and_does_not_persist_on_oauth_return() throws Exception {
     final String token = this.cache.issue(this.owner, DatabaseField.DISCORD_ID).orElseThrow();
-    assertThatIllegalArgumentException().isThrownBy(() -> this.service.discord(token, "42", "invalid\ntext"));
-    assertThat(this.service.discord(token, "42", "account.name")).isEqualTo("Fixture");
+    assertThatIllegalArgumentException().isThrownBy(() -> this.service.discord(token, "42", "invalid\ntext", OptionalLong.empty()));
+    assertThat(this.service.discord(token, "42", "account.name", OptionalLong.empty())).isEqualTo("Fixture");
     verify(this.owner).sendMessage(any(Component.class));
     verify(this.commit, never()).bind(any());
-    assertThatIllegalArgumentException().isThrownBy(() -> this.service.discord(token, "99", "other"));
+    assertThatIllegalArgumentException().isThrownBy(() -> this.service.discord(token, "99", "other", OptionalLong.empty()));
   }
 }

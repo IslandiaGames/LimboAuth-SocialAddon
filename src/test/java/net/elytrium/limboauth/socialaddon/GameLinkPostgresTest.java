@@ -20,6 +20,7 @@ package net.elytrium.limboauth.socialaddon;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -35,9 +36,11 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import net.elytrium.limboapi.api.LimboFactory;
@@ -65,6 +68,7 @@ class GameLinkPostgresTest {
 
   private enum Reservation {
     SUCCESS,
+    SEPARATE_APPROVAL,
     MISSING,
     OCCUPIED,
     DISCONNECTED
@@ -127,17 +131,31 @@ class GameLinkPostgresTest {
     final var service = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
     try (var bridge = new GameIdentity(addon, auth, socials, mock(LimboFactory.class), KEY, service,
         "https://islandia.test/account/", new InetSocketAddress("127.0.0.1", 0))) {
-      bridge.linkCache().admit(owner, true, true);
+      final boolean approval = reservation == Reservation.SEPARATE_APPROVAL;
+      bridge.linkCache().admit(owner, !approval, true, approval ? OptionalLong.of(7L) : OptionalLong.empty());
       final String token = bridge.linkCache().issue(owner, DatabaseField.DISCORD_ID).orElseThrow();
       final var preview = post(bridge, "discord/link-preview", Map.of("token", token));
       assertThat(preview.statusCode()).isEqualTo(200);
-      assertThat(JSON.fromJson(preview.body(), JsonObject.class))
-          .isEqualTo(JSON.toJsonTree(Map.of("nickname", "Fixture", "clientId", "123")));
-      final var request = Map.of("token", token, "discordId", "456", "username", "provider.user");
+      final var expected = approval ? Map.of("nickname", "Fixture", "clientId", "123", "gameId", id, "approvalVersion", 7L)
+          : Map.of("nickname", "Fixture", "clientId", "123");
+      assertThat(JSON.fromJson(preview.body(), JsonObject.class)).isEqualTo(JSON.toJsonTree(expected));
+      final var request = new HashMap<String, Object>(Map.of("token", token, "discordId", "456", "username", "provider.user"));
+      if (approval) {
+        checkTelegramDelivery(bridge, socials, manager, id, token);
+        assertThat(post(bridge, "discord/link", request).statusCode()).isEqualTo(422);
+        request.put("approvalVersion", 6L);
+        assertThat(post(bridge, "discord/link", request).statusCode()).isEqualTo(422);
+        verify(owner, never()).sendMessage(any(Component.class));
+        request.put("approvalVersion", 7L);
+      }
       assertThat(post(bridge, "discord/link", request).statusCode()).isEqualTo(200);
       assertThat(post(bridge, "discord/link", request).statusCode()).isEqualTo(422);
       assertThat(calls).isEmpty();
-      assertThat(socials.countOf()).isZero();
+      if (approval) {
+        assertThat(socials.queryForId("fixture").getDiscordID()).isNull();
+      } else {
+        assertThat(socials.countOf()).isZero();
+      }
       if (reservation == Reservation.OCCUPIED) {
         final var existing = new SocialPlayer("fixture");
         existing.setDiscordID(789L);
@@ -153,13 +171,14 @@ class GameLinkPostgresTest {
         assertThat(socials.queryForId("fixture").getDiscordID()).isEqualTo(789L);
         return;
       }
-      assertThat(calls.get("/internal/identity/channel-changing")).isEqualTo(JSON.toJsonTree(Map.of("id", id, "field", "DISCORD_ID")));
+      final var change = approval ? Map.of("id", id, "field", "DISCORD_ID", "approvalVersion", 7L) : Map.of("id", id, "field", "DISCORD_ID");
+      assertThat(calls.get("/internal/identity/channel-changing")).isEqualTo(JSON.toJsonTree(change));
       if (reservation == Reservation.MISSING) {
         assertThat(calls).hasSize(1);
       } else {
         assertThat(calls.get("/internal/identity/channel-changed")).isEqualTo(JSON.toJsonTree(Map.of("id", id, "operation", operation)));
       }
-      if (reservation == Reservation.SUCCESS) {
+      if (reservation == Reservation.SUCCESS || approval) {
         assertThat(socials.queryForId("fixture").getDiscordID()).isEqualTo(456L);
         verify(manager).registerHook("DISCORD_ID", 456L);
       } else {
@@ -170,7 +189,22 @@ class GameLinkPostgresTest {
     }
   }
 
-  private static HttpResponse<String> post(final GameIdentity bridge, final String action, final Map<String, String> payload) throws Exception {
+  private static void checkTelegramDelivery(final GameIdentity bridge, final Dao<SocialPlayer, String> socials, final SocialManager manager,
+                                            final UUID id, final String token) throws Exception {
+    final var payload = Map.of("id", id, "nickname", "Fixture", "token", token, "message", "Confirm provider.user");
+    final var existing = new SocialPlayer("fixture");
+    existing.setVkID(789L);
+    socials.create(existing);
+    assertThat(post(bridge, "discord/link-telegram", payload).body()).isEqualTo("false");
+    existing.setTelegramID(321L);
+    socials.update(existing);
+    when(manager.sendTelegram(321L, "Confirm provider.user")).thenReturn(true);
+    assertThat(post(bridge, "discord/link-telegram", payload).body()).isEqualTo("true");
+    verify(manager).sendTelegram(321L, "Confirm provider.user");
+    verify(manager, never()).broadcastMessage(any(SocialPlayer.class), any(String.class));
+  }
+
+  private static HttpResponse<String> post(final GameIdentity bridge, final String action, final Map<String, ?> payload) throws Exception {
     final var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + bridge.port() + "/v1/" + action))
         .timeout(Duration.ofSeconds(5)).header("Authorization", "Bearer " + KEY).header("Content-Type", "application/json")
         .POST(HttpRequest.BodyPublishers.ofString(JSON.toJson(payload), StandardCharsets.UTF_8)).build();

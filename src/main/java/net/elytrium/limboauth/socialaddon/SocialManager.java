@@ -198,6 +198,12 @@ public class SocialManager {
     this.buttonIdMap.put(item.getValue(), item.getId());
   }
 
+  boolean sendTelegram(long id, String message) {
+    return this.providers.stream()
+        .filter(provider -> SocialPlayer.TELEGRAM_DB_FIELD.equals(provider.getSocial().getDbField()))
+        .anyMatch(provider -> provider.execute(social -> social.sendMessage(id, message)));
+  }
+
   public void broadcastMessage(SocialPlayer player, String message, List<List<AbstractSocial.ButtonItem>> item) {
     this.broadcastMessage(player, message, item, AbstractSocial.ButtonVisibility.DEFAULT);
   }

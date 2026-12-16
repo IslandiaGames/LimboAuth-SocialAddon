@@ -20,13 +20,14 @@ package net.elytrium.limboauth.socialaddon;
 import com.velocitypowered.api.proxy.Player;
 import java.time.Instant;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.UUID;
 import net.elytrium.limboauth.socialaddon.model.SocialPlayer.DatabaseField;
 
 /** Transitions are atomic. A different player connection never inherits a credential, even with the same UUID. */
 interface SocialLinkCache {
 
-  record Session(Player player, UUID id, Instant expires, boolean discordEnabled) { }
+  record Session(Player player, UUID id, Instant expires, boolean discordEnabled, OptionalLong approvalVersion) { }
 
   record Contact(DatabaseField field, long id, String username) {
 
@@ -52,15 +53,19 @@ interface SocialLinkCache {
 
   Contact web(String nick, String token, boolean consume);
 
-  void admit(Player player, boolean allowed, boolean discordEnabled);
+  void admit(Player player, boolean allowed, boolean discordEnabled, OptionalLong approvalVersion);
 
   boolean admitted(Player player);
 
   Optional<String> issue(Player player, DatabaseField field);
 
-  String previewDiscord(String token);
+  Session previewDiscord(String token);
 
-  Request reserve(String token, Contact contact);
+  default Request reserve(String token, Contact contact) {
+    return this.reserve(token, contact, OptionalLong.empty());
+  }
+
+  Request reserve(String token, Contact contact, OptionalLong approvedVersion);
 
   Request decideBot(String token, DatabaseField field, long id, boolean approve);
 

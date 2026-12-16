@@ -43,6 +43,7 @@ import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.OptionalLong;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -85,6 +86,7 @@ class GameAdmissionTest {
   private final CompletableFuture<Void> respond = new CompletableFuture<>();
   private volatile boolean holdPoll;
   private volatile boolean trusted;
+  private volatile OptionalLong approvalVersion = OptionalLong.empty();
   private HttpServer service;
   private GameIdentity identity;
   private GameAdmission gate;
@@ -153,7 +155,11 @@ class GameAdmissionTest {
     this.gate.entered(new ServerPostConnectEvent(this.player, null));
     this.gate.entered(new ServerPostConnectEvent(this.player, this.lobby));
     assertThat(this.calls).containsExactly("start", "poll", "poll", "finish");
-    assertThat(this.identity.linkCache().issue(this.player, SocialPlayer.DatabaseField.DISCORD_ID)).isPresent();
+    final var cache = this.identity.linkCache();
+    final var token = cache.issue(this.player, SocialPlayer.DatabaseField.DISCORD_ID).orElseThrow();
+    assertThat(cache.previewDiscord(token).approvalVersion()).isEmpty();
+    assertThat(cache.reserve(token, new SocialLinkCache.Contact(SocialPlayer.DatabaseField.DISCORD_ID, 42L, "user")).session().player())
+        .isSameAs(this.player);
   }
 
   @ParameterizedTest
@@ -204,6 +210,25 @@ class GameAdmissionTest {
   }
 
   @Test
+  void trusted_login_offers_only_discord_with_separate_approval_after_finish() throws Exception {
+    this.trusted = true;
+    this.approvalVersion = OptionalLong.of(7L);
+    this.poll.set("approved");
+    this.gate.queue(this.login);
+    this.next();
+    this.awaitRelease();
+    assertThat(this.credentials).containsExactly(false);
+    assertThat(this.mayConnect()).isTrue();
+    final var cache = this.identity.linkCache();
+    assertThat(cache.issue(this.player, SocialPlayer.DatabaseField.DISCORD_ID)).isEmpty();
+    this.gate.entered(new ServerPostConnectEvent(this.player, null));
+    final var token = cache.issue(this.player, SocialPlayer.DatabaseField.DISCORD_ID).orElseThrow();
+    assertThat(cache.previewDiscord(token).approvalVersion()).isEqualTo(this.approvalVersion);
+    assertThat(cache.issue(this.player, SocialPlayer.DatabaseField.TELEGRAM_ID)).isEmpty();
+    assertThat(cache.issue(this.player, SocialPlayer.DatabaseField.VK_ID)).isEmpty();
+  }
+
+  @Test
   void consumed_cached_login_keeps_only_the_site_fallback() throws Exception {
     this.trusted = true;
     this.poll.set("approved");
@@ -214,6 +239,7 @@ class GameAdmissionTest {
     assertThat(this.identity.linkCache().admitted(this.player)).isFalse();
     this.gate.entered(new ServerPostConnectEvent(this.player, null));
     assertThat(this.identity.linkCache().admitted(this.player)).isTrue();
+    assertThat(this.identity.linkCache().issue(this.player, SocialPlayer.DatabaseField.DISCORD_ID)).isEmpty();
     assertThat(this.identity.linkCache().issue(this.player, SocialPlayer.DatabaseField.VK_ID)).isEmpty();
     final var disconnect = mock(DisconnectEvent.class);
     when(disconnect.getPlayer()).thenReturn(this.player);
@@ -310,7 +336,8 @@ class GameAdmissionTest {
         assertThat(body.get("ip").getAsString()).isEqualTo("192.0.2.8");
         response.addProperty("state", this.trusted ? "approved" : fresh ? "pending" : "password");
         response.addProperty("attempt", "fixture-attempt");
-        response.addProperty("linkAllowed", fresh);
+        response.addProperty("linkAllowed", fresh && this.approvalVersion.isEmpty());
+        this.approvalVersion.ifPresent(version -> response.addProperty("discordApprovalVersion", version));
         response.addProperty("discordLinkEnabled", true);
       } else if ("poll".equals(action)) {
         this.pollReceived.complete(null);

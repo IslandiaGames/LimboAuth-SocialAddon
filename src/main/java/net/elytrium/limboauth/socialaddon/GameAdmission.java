@@ -25,6 +25,7 @@ import com.velocitypowered.api.event.player.ServerPostConnectEvent;
 import com.velocitypowered.api.event.player.ServerPreConnectEvent;
 import com.velocitypowered.api.proxy.Player;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
@@ -124,7 +125,7 @@ public final class GameAdmission {
       if (attempt != null && attempt.approved && player.isActive() && this.attempts.remove(player, attempt)) {
         try {
           if ("done".equals(attempt.request("finish"))) {
-            this.identity.linkCache().admit(player, attempt.linkAllowed, attempt.discordLinkEnabled);
+            this.identity.linkCache().admit(player, attempt.linkAllowed, attempt.discordLinkEnabled, attempt.approvalVersion);
             return;
           }
         } catch (RuntimeException failure) {
@@ -158,6 +159,7 @@ public final class GameAdmission {
     private volatile boolean approved;
     private volatile boolean linkAllowed;
     private volatile boolean discordLinkEnabled;
+    private volatile OptionalLong approvalVersion = OptionalLong.empty();
     private volatile String token;
 
     private Attempt(Player player) {
@@ -199,6 +201,10 @@ public final class GameAdmission {
             this.token = result.get("attempt").getAsString();
             this.linkAllowed = fresh && result.has("linkAllowed") && result.get("linkAllowed").getAsBoolean();
             this.discordLinkEnabled = result.has("discordLinkEnabled") && result.get("discordLinkEnabled").getAsBoolean();
+            final var version = result.get("discordApprovalVersion");
+            if (!this.linkAllowed && version != null && !version.isJsonNull()) {
+              this.approvalVersion = OptionalLong.of(version.getAsLong());
+            }
           }
           if (!this.active()) {
             this.abandon();
