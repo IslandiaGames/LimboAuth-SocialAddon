@@ -157,24 +157,32 @@ class SocialLinkTest {
   }
 
   @Test
+  void greeting_after_auto_login_only_opens_the_link_menu_for_unlinked_services() throws Exception {
+    final var links = mock(GameLinkService.class);
+    final var player = player();
+    when(links.requiresLogin(player)).thenReturn(true);
+    final var settings = this.settings();
+    settings.MAIN.LINKAGE_MAIN_CMD = "connect";
+    final var menu = this.menu(settings, Optional.of(links));
+    final var greeting = menu.announcement(player, Set.of(DatabaseField.DISCORD_ID)).orElseThrow();
+    assertThat(text(greeting)).contains("[Telegram]", "[Discord ✓]", "[VK]").doesNotContain("Войти с паролем");
+    assertThat(hints(greeting)).contains("Открыть меню привязки").doesNotContain("Сбросить автовход", "войдите с паролем");
+    assertThat(clicks(greeting)).containsExactly(ClickEvent.runCommand("/connect"), ClickEvent.runCommand("/connect"));
+    verify(links, never()).issue(any(), any(), any());
+  }
+
+  @Test
   void password_login_is_an_explicit_action_and_not_shown_when_every_service_is_linked() throws Exception {
     final var links = mock(GameLinkService.class);
     final var player = player();
     when(links.requiresLogin(player)).thenReturn(true);
     final var menu = this.menu(this.settings(), Optional.of(links));
-    final var message = menu.announcement(player).orElseThrow();
+    final var message = menu.usage(player, "addsocial");
     assertThat(text(message)).contains("[Войти с паролем]");
     assertThat(urls(message)).isEmpty();
     assertThat(hints(message)).contains("Сбросить автовход").doesNotContain("!account link");
-    final var clicks = new ArrayList<ClickEvent>();
-    for (final var part : message.iterable(ComponentIteratorType.DEPTH_FIRST)) {
-      final var click = part.clickEvent();
-      if (click != null) {
-        clicks.add(click);
-      }
-    }
-    assertThat(clicks).containsExactly(ClickEvent.runCommand("/addsocial reauth"));
-    final var linked = menu.announcement(player, Set.of(DatabaseField.values())).orElseThrow();
+    assertThat(clicks(message)).containsExactly(ClickEvent.runCommand("/addsocial reauth"));
+    final var linked = menu.usage(player, "addsocial", Set.of(DatabaseField.values()));
     assertThat(text(linked)).contains("[Telegram ✓]", "[VK ✓]", "[Discord ✓]").doesNotContain("Войти с паролем");
     verify(links, never()).issue(any(), any(), any());
     final var addon = mock(Addon.class);
@@ -690,6 +698,17 @@ class SocialLinkTest {
   private SocialLinkMenu menu(final Settings settings, final Optional<GameLinkService> links) {
     final var serializer = new Serializer(Objects.requireNonNull(Serializers.LEGACY_AMPERSAND.getSerializer()));
     return new SocialLinkMenu(settings.MAIN, serializer, mock(Logger.class), ignored -> Optional.empty(), links);
+  }
+
+  private static List<ClickEvent> clicks(final Component message) {
+    final var clicks = new ArrayList<ClickEvent>();
+    for (final var part : message.iterable(ComponentIteratorType.DEPTH_FIRST)) {
+      final var click = part.clickEvent();
+      if (click != null) {
+        clicks.add(click);
+      }
+    }
+    return clicks;
   }
 
   private static String hints(final Component message) {

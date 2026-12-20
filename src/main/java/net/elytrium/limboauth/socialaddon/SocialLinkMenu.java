@@ -107,7 +107,7 @@ public final class SocialLinkMenu {
       return Optional.empty();
     }
     return Optional.of(this.announcement.append(Component.newline()).append(Component.newline())
-        .append(this.buttons(player, resolved, linkedServices)));
+        .append(this.buttons(player, resolved, linkedServices, LoginAction.OPEN_MENU)));
   }
 
   public boolean ready(final Player player) {
@@ -129,7 +129,7 @@ public final class SocialLinkMenu {
       return this.notConfigured;
     }
     return this.serializer.deserialize(this.usage.replace("{NICKNAME}", player.getUsername()))
-        .append(Component.newline()).append(this.buttons(player, selected, linkedServices));
+        .append(Component.newline()).append(this.buttons(player, selected, linkedServices, LoginAction.SHOW_LOGIN));
   }
 
   private List<Contact> resolveContacts() {
@@ -149,17 +149,19 @@ public final class SocialLinkMenu {
     return provider == Provider.VK ? SocialContactLinks.vkMessages(url) : url;
   }
 
-  private Component buttons(final Player player, final List<Contact> selected, final Set<SocialPlayer.DatabaseField> linkedServices) {
-    final boolean login = this.links.filter(service -> service.requiresLogin(player)).isPresent()
-        && selected.stream().anyMatch(contact -> !linkedServices.contains(contact.provider().dbField));
+  private Component buttons(final Player player, final List<Contact> selected, final Set<SocialPlayer.DatabaseField> linkedServices,
+                            final LoginAction onLoginRequired) {
+    final var action = this.links.filter(service -> service.requiresLogin(player)).isPresent()
+        && selected.stream().anyMatch(contact -> !linkedServices.contains(contact.provider().dbField))
+        ? onLoginRequired : LoginAction.NONE;
     Component result = Component.empty();
     for (final var contact : selected) {
       if (!result.equals(Component.empty())) {
         result = result.append(Component.space());
       }
-      result = result.append(this.button(player, contact, linkedServices.contains(contact.provider().dbField), login));
+      result = result.append(this.button(player, contact, linkedServices.contains(contact.provider().dbField), action));
     }
-    if (login) {
+    if (action == LoginAction.SHOW_LOGIN) {
       return result.append(Component.newline()).append(Component.text("[Войти с паролем]", NamedTextColor.YELLOW)
           .clickEvent(ClickEvent.runCommand(this.command + " reauth"))
           .hoverEvent(Component.text("Сбросить автовход. Перезайдите на сервер и введите пароль.")));
@@ -167,7 +169,7 @@ public final class SocialLinkMenu {
     return result;
   }
 
-  private Component button(final Player player, final Contact contact, final boolean linked, final boolean login) {
+  private Component button(final Player player, final Contact contact, final boolean linked, final LoginAction action) {
     final var provider = contact.provider();
     Component label = Component.text(provider.label, provider.color);
     if (linked) {
@@ -182,7 +184,11 @@ public final class SocialLinkMenu {
     if (linked) {
       return button.hoverEvent(Component.text("Этот сервис уже привязан.", NamedTextColor.GREEN));
     }
-    if (login) {
+    if (action == LoginAction.OPEN_MENU) {
+      return button.clickEvent(ClickEvent.runCommand(this.command))
+          .hoverEvent(Component.text("Открыть меню привязки", NamedTextColor.YELLOW));
+    }
+    if (action == LoginAction.SHOW_LOGIN) {
       return button.hoverEvent(Component.text("Для привязки войдите с паролем.", NamedTextColor.YELLOW));
     }
     final var invitation = this.links.get().issue(player, provider.dbField, contact.url());
@@ -194,6 +200,10 @@ public final class SocialLinkMenu {
     return button.clickEvent(ClickEvent.openUrl(invitation.get()))
         .hoverEvent(Component.text(provider.hint()).append(Component.newline())
             .append(Component.text(lifetime, NamedTextColor.GRAY)));
+  }
+
+  private enum LoginAction {
+    NONE, OPEN_MENU, SHOW_LOGIN
   }
 
   private record Contact(Provider provider, String url) {
