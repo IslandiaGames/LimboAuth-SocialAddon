@@ -64,7 +64,8 @@ class StaffGroupSyncTest {
   @Test
   void rejects_the_entire_malformed_snapshot_before_accessing_luckperms() {
     var malformed = List.of("null", "{}", "\"default\"", "[null]", "[1]", "[true]", "[{}]", "[\"\"]", "[\"bad group\"]",
-        "[\"bad\\nname\"]", "[\"islandia-staff-default\"]", "[\"islandia-store-premium\"]", "[\"0123456789012345678901234567890123456\"]");
+        "[\"bad\\nname\"]", "[\"islandia-staff-default\"]", "[\"ISLANDIA-STAFF-OPERATOR\"]",
+        "[\"islandia-store-premium\"]", "[\"0123456789012345678901234567890123456\"]");
     try (var provider = mockStatic(LuckPermsProvider.class)) {
       for (String invalidGroups : malformed) {
         var snapshot = new JsonObject();
@@ -209,6 +210,43 @@ class StaffGroupSyncTest {
     updates.publish(api);
     verify(messenger).pushUpdate();
     verify(messenger).pushUserUpdate(user);
+  }
+
+  @Test
+  void stale_operator_requests_cannot_recreate_a_group_or_clear_an_existing_assignment() {
+    var previous = parent("islandia-staff-admin");
+    var player = new StoredPlayer(List.of(previous));
+    player.group("islandia-staff-admin", true);
+    try (var provider = mockStatic(LuckPermsProvider.class)) {
+      provider.when(LuckPermsProvider::get).thenReturn(player.api);
+      var sync = new StaffGroupSync();
+      for (String name : List.of("operator", "OPERATOR", "islandia.operator", "Islandia.Operator")) {
+        var snapshot = new JsonObject();
+        snapshot.add(player.id.toString(), JsonParser.parseString("[\"" + name + "\"]"));
+        assertThat(sync.exists(name)).isFalse();
+        assertThatThrownBy(() -> sync.apply(snapshot, Set.of(player.id))).isInstanceOf(IllegalStateException.class);
+        assertThat(player.stored).containsExactly(previous);
+      }
+      verify(player.groups, never()).loadGroup(anyString());
+      verify(player.users, never()).saveUser(player.user);
+    }
+  }
+
+  @Test
+  void an_outdated_staff_entry_does_not_block_other_recipients() {
+    var player = new StoredPlayer(List.of());
+    player.group("default", false);
+    player.group("islandia-staff-default", true);
+    var snapshot = new JsonObject();
+    snapshot.add(player.id.toString(), JsonParser.parseString("[\"default\"]"));
+    snapshot.add(UUID.randomUUID().toString(), JsonParser.parseString("[\"operator\"]"));
+    try (var provider = mockStatic(LuckPermsProvider.class)) {
+      provider.when(LuckPermsProvider::get).thenReturn(player.api);
+      assertThatThrownBy(() -> new StaffGroupSync().apply(snapshot)).isInstanceOf(IllegalStateException.class);
+      verify(player.users).saveUser(player.user);
+      verify(player.messenger).pushUserUpdate(player.user);
+      verify(player.groups, never()).loadGroup("operator");
+    }
   }
 
   @Test

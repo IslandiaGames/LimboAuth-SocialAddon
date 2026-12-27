@@ -27,6 +27,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -95,7 +96,7 @@ final class StaffGroupSync {
   }
 
   boolean exists(String name) {
-    return assignable(name) && LuckPermsProvider.get().getGroupManager().loadGroup(name).join().isPresent();
+    return validName(name) && !retired(name) && LuckPermsProvider.get().getGroupManager().loadGroup(name).join().isPresent();
   }
 
   void apply(JsonObject snapshot) {
@@ -148,7 +149,7 @@ final class StaffGroupSync {
       }
       var groups = new ArrayList<String>();
       for (var value : entry.getValue().getAsJsonArray()) {
-        if (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString() || !assignable(value.getAsString())) {
+        if (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString() || !validName(value.getAsString())) {
           throw new IllegalArgumentException("Invalid Staff group");
         }
         groups.add(value.getAsString());
@@ -161,6 +162,10 @@ final class StaffGroupSync {
   }
 
   private void syncUser(LuckPerms api, UUID id, List<String> groups, Collection<Node> actual, Set<String> prepared, Set<String> managed) {
+    // A stale assignment is not a revocation. Leave this player pending while other recipients synchronize.
+    if (groups.stream().anyMatch(StaffGroupSync::retired)) {
+      throw new IllegalStateException("Staff requested a retired group");
+    }
     Set<String> desired = new HashSet<>();
     for (String name : groups) {
       if (!prepared.contains(name) && !this.ensureGroup(api, name)) {
@@ -222,9 +227,14 @@ final class StaffGroupSync {
     return changed;
   }
 
-  private static boolean assignable(String name) {
+  private static boolean retired(String name) {
+    return "operator".equalsIgnoreCase(name) || "islandia.operator".equalsIgnoreCase(name);
+  }
+
+  private static boolean validName(String name) {
+    String normalized = name.toLowerCase(Locale.ROOT);
     return !name.isEmpty() && name.length() <= 36 && name.chars().noneMatch(ch -> Character.isWhitespace(ch) || Character.isISOControl(ch))
-        && !name.startsWith(PREFIX) && !name.startsWith("islandia-store-");
+        && !normalized.startsWith(PREFIX) && !normalized.startsWith("islandia-store-");
   }
 
   static String wrapperName(String name) {

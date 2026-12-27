@@ -122,6 +122,10 @@ blank, malformed and unsuccessful responses preserve the previous assignments.
 The complete snapshot is validated before any LuckPerms changes. A failed user
 save is retried even when the loaded user already contains the unsaved changes.
 
+Staff cannot grant the retired game group or its legacy alias. A stale request
+leaves that player's current assignment unchanged and pending. Other valid
+assignments in the same snapshot still synchronize.
+
 Group synchronization keeps retrying every 30 seconds. Its first failure, a change
 of failure reason and a five-minute reminder include the safe HTTP status or error
 type, the fetch/apply stage and sanitized stack locations. Upstream messages,
