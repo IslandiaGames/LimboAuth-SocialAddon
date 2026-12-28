@@ -225,6 +225,8 @@ public class Settings extends YamlConfig {
 
       @Placeholders({"{NICKNAME}"})
       public String LINK_CMD_USAGE = "{PRFX} Select a service below and follow its instructions.";
+      @Placeholders({"{COMMAND}"})
+      public String LINK_REAUTH_HINT = "{PRFX} Run {COMMAND} reauth to reset automatic login, then reconnect with your password to link a service.";
       public String LINK_NOT_CONFIGURED = "{PRFX} Account linking to this service is not configured.";
       @Placeholders({"{NICKNAME}"})
       public String LINK_CONTACT_HOVER = "Open the bot and send '!account link {NICKNAME}'";

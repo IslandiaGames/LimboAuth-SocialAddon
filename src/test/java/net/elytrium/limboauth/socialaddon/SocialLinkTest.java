@@ -136,7 +136,7 @@ class SocialLinkTest {
     verify(dao).queryForId("fixture");
     verify(links, never()).issue(player, DatabaseField.DISCORD_ID, settings.MAIN.DISCORD.CONTACT);
     assertThat(urls(message.getValue())).containsExactly(telegram);
-    assertThat(text(message.getValue())).contains("[Telegram]", "[Discord ✓]", "[VK] ×").doesNotContain("Войти с паролем");
+    assertThat(text(message.getValue())).contains("[Telegram]", "[Discord ✓]", "[VK] ×").doesNotContain("Войти с паролем", "reauth");
     assertThat(hints(message.getValue())).contains("5 мин.", "/addsocial", "уже привязан", "временно недоступен").doesNotContain("!account link");
   }
 
@@ -157,7 +157,7 @@ class SocialLinkTest {
   }
 
   @Test
-  void greeting_after_auto_login_only_opens_the_link_menu_for_unlinked_services() throws Exception {
+  void greeting_after_auto_login_only_requests_help_for_unlinked_services() throws Exception {
     final var links = mock(GameLinkService.class);
     final var player = player();
     when(links.requiresLogin(player)).thenReturn(true);
@@ -165,26 +165,50 @@ class SocialLinkTest {
     settings.MAIN.LINKAGE_MAIN_CMD = "connect";
     final var menu = this.menu(settings, Optional.of(links));
     final var greeting = menu.announcement(player, Set.of(DatabaseField.DISCORD_ID)).orElseThrow();
-    assertThat(text(greeting)).contains("[Telegram]", "[Discord ✓]", "[VK]").doesNotContain("Войти с паролем");
-    assertThat(hints(greeting)).contains("Открыть меню привязки").doesNotContain("Сбросить автовход", "войдите с паролем");
+    assertThat(text(greeting)).contains("[Telegram]", "[Discord ✓]", "[VK]").doesNotContain("Войти с паролем", "reauth");
+    assertThat(hints(greeting)).contains("Как привязать сервис").doesNotContain("reauth", "войдите с паролем");
     assertThat(clicks(greeting)).containsExactly(ClickEvent.runCommand("/connect"), ClickEvent.runCommand("/connect"));
     verify(links, never()).issue(any(), any(), any());
   }
 
   @Test
-  void password_login_is_an_explicit_action_and_not_shown_when_every_service_is_linked() throws Exception {
+  void restricted_linking_shows_one_plain_hint_instead_of_another_menu_or_a_reset_button() throws Exception {
     final var links = mock(GameLinkService.class);
     final var player = player();
     when(links.requiresLogin(player)).thenReturn(true);
     final var menu = this.menu(this.settings(), Optional.of(links));
-    final var message = menu.usage(player, "addsocial");
-    assertThat(text(message)).contains("[Войти с паролем]");
-    assertThat(urls(message)).isEmpty();
-    assertThat(hints(message)).contains("Сбросить автовход").doesNotContain("!account link");
-    assertThat(clicks(message)).containsExactly(ClickEvent.runCommand("/addsocial reauth"));
-    final var linked = menu.usage(player, "addsocial", Set.of(DatabaseField.values()));
-    assertThat(text(linked)).contains("[Telegram ✓]", "[VK ✓]", "[Discord ✓]").doesNotContain("Войти с паролем");
+    for (final String alias : List.of("addsocial", "2fa", "addtg", "addds", "addvk")) {
+      final var message = menu.usage(player, alias);
+      assertThat(text(message)).containsOnlyOnce("/addsocial reauth")
+          .doesNotContain("Войти с паролем", "[Telegram", "[Discord", "[VK", "{COMMAND}");
+      assertThat(clicks(message)).isEmpty();
+      assertThat(hints(message)).isEmpty();
+    }
     verify(links, never()).issue(any(), any(), any());
+  }
+
+  @Test
+  void only_unlinked_providers_need_the_configured_reauthentication_hint() throws Exception {
+    final var links = mock(GameLinkService.class);
+    final var player = player();
+    when(links.requiresLogin(player)).thenReturn(true);
+    final var settings = this.settings();
+    settings.MAIN.LINKAGE_MAIN_CMD = "connect";
+    settings.MAIN.STRINGS.LINK_REAUTH_HINT = "&7Сбросьте автовход командой &f{COMMAND} reauth&7.";
+    final var menu = this.menu(settings, Optional.of(links));
+    final var linked = menu.usage(player, "connect", Set.of(DatabaseField.values()));
+    assertThat(text(linked)).contains("[Telegram ✓]", "[VK ✓]", "[Discord ✓]").doesNotContain("Войти с паролем", "reauth");
+    assertThat(clicks(linked)).isEmpty();
+    final var discord = Set.of(DatabaseField.DISCORD_ID);
+    assertThat(text(menu.usage(player, "addds", discord))).contains("[Discord ✓]").doesNotContain("reauth");
+    assertThat(text(menu.usage(player, "addtg", discord))).isEqualTo("Сбросьте автовход командой /connect reauth.");
+    verify(links, never()).issue(any(), any(), any());
+  }
+
+  @Test
+  void manually_entered_reauth_still_requests_a_password_login() throws Exception {
+    final var player = player();
+    final var menu = this.menu(this.settings());
     final var addon = mock(Addon.class);
     final var identity = mock(GameIdentity.class);
     when(addon.identity()).thenReturn(identity);

@@ -49,8 +49,10 @@ email address or Telegram account after OAuth or bot consent. Adding Telegram
 itself requires email for this step. The website asks for an explicit decision
 without opening a web session. The final action always belongs to the original
 Minecraft connection. A second factor verified at login is never requested again
-for this flow. If no eligible proof is available, `/addsocial reauth` clears
-automatic login so the player can reconnect with a password.
+for this flow. If no eligible proof is available, selecting an unlinked service
+or requesting its menu shows a plain text hint once per request. The player
+can type `/addsocial reauth` to clear automatic login and reconnect with a
+password. Clicking a service never clears automatic login.
 
 - Telegram receives a `start` token when the user starts the bot. VK receives a
   `ref` value when the user begins or continues the private conversation. Both

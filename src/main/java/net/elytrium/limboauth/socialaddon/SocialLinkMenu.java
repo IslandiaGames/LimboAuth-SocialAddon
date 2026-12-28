@@ -48,6 +48,7 @@ public final class SocialLinkMenu {
   private final String discordHover;
   private final Component announcement;
   private final Component notConfigured;
+  private final Component reauthHint;
 
   public SocialLinkMenu(Settings.MAIN settings, Serializer serializer, Logger logger,
                         Function<String, Optional<String>> discoveredContacts) {
@@ -65,6 +66,7 @@ public final class SocialLinkMenu {
     this.discordHover = settings.STRINGS.LINK_DISCORD_CONTACT_HOVER;
     this.announcement = serializer.deserialize(settings.STRINGS.LINK_ANNOUNCEMENT);
     this.notConfigured = serializer.deserialize(settings.STRINGS.LINK_NOT_CONFIGURED);
+    this.reauthHint = serializer.deserialize(settings.STRINGS.LINK_REAUTH_HINT.replace("{COMMAND}", this.command));
     List<Contact> configured = new ArrayList<>();
     this.addContact(configured, Provider.TELEGRAM, settings.TELEGRAM.ENABLED, settings.TELEGRAM.CONTACT, logger);
     this.addContact(configured, Provider.DISCORD, settings.DISCORD.ENABLED, settings.DISCORD.CONTACT, logger);
@@ -106,8 +108,7 @@ public final class SocialLinkMenu {
     if (resolved.isEmpty() || this.announcement.equals(Component.empty())) {
       return Optional.empty();
     }
-    return Optional.of(this.announcement.append(Component.newline()).append(Component.newline())
-        .append(this.buttons(player, resolved, linkedServices, LoginAction.OPEN_MENU)));
+    return Optional.of(this.render(player, resolved, linkedServices, View.GREETING));
   }
 
   public boolean ready(final Player player) {
@@ -128,8 +129,7 @@ public final class SocialLinkMenu {
     if (selected.isEmpty()) {
       return this.notConfigured;
     }
-    return this.serializer.deserialize(this.usage.replace("{NICKNAME}", player.getUsername()))
-        .append(Component.newline()).append(this.buttons(player, selected, linkedServices, LoginAction.SHOW_LOGIN));
+    return this.render(player, selected, linkedServices, View.COMMAND);
   }
 
   private List<Contact> resolveContacts() {
@@ -149,27 +149,26 @@ public final class SocialLinkMenu {
     return provider == Provider.VK ? SocialContactLinks.vkMessages(url) : url;
   }
 
-  private Component buttons(final Player player, final List<Contact> selected, final Set<SocialPlayer.DatabaseField> linkedServices,
-                            final LoginAction onLoginRequired) {
-    final var action = this.links.filter(service -> service.requiresLogin(player)).isPresent()
-        && selected.stream().anyMatch(contact -> !linkedServices.contains(contact.provider().dbField))
-        ? onLoginRequired : LoginAction.NONE;
-    Component result = Component.empty();
+  private Component render(final Player player, final List<Contact> selected, final Set<SocialPlayer.DatabaseField> linkedServices,
+                           final View view) {
+    final boolean requiresLogin = this.links.filter(service -> service.requiresLogin(player)).isPresent()
+        && selected.stream().anyMatch(contact -> !linkedServices.contains(contact.provider().dbField));
+    if (requiresLogin && view == View.COMMAND) {
+      return this.reauthHint;
+    }
+    final var header = view == View.GREETING ? this.announcement.append(Component.newline())
+        : this.serializer.deserialize(this.usage.replace("{NICKNAME}", player.getUsername()));
+    Component buttons = Component.empty();
     for (final var contact : selected) {
-      if (!result.equals(Component.empty())) {
-        result = result.append(Component.space());
+      if (!buttons.equals(Component.empty())) {
+        buttons = buttons.append(Component.space());
       }
-      result = result.append(this.button(player, contact, linkedServices.contains(contact.provider().dbField), action));
+      buttons = buttons.append(this.button(player, contact, linkedServices.contains(contact.provider().dbField), requiresLogin));
     }
-    if (action == LoginAction.SHOW_LOGIN) {
-      return result.append(Component.newline()).append(Component.text("[Войти с паролем]", NamedTextColor.YELLOW)
-          .clickEvent(ClickEvent.runCommand(this.command + " reauth"))
-          .hoverEvent(Component.text("Сбросить автовход. Перезайдите на сервер и введите пароль.")));
-    }
-    return result;
+    return header.append(Component.newline()).append(buttons);
   }
 
-  private Component button(final Player player, final Contact contact, final boolean linked, final LoginAction action) {
+  private Component button(final Player player, final Contact contact, final boolean linked, final boolean requiresLogin) {
     final var provider = contact.provider();
     Component label = Component.text(provider.label, provider.color);
     if (linked) {
@@ -184,12 +183,9 @@ public final class SocialLinkMenu {
     if (linked) {
       return button.hoverEvent(Component.text("Этот сервис уже привязан.", NamedTextColor.GREEN));
     }
-    if (action == LoginAction.OPEN_MENU) {
+    if (requiresLogin) {
       return button.clickEvent(ClickEvent.runCommand(this.command))
-          .hoverEvent(Component.text("Открыть меню привязки", NamedTextColor.YELLOW));
-    }
-    if (action == LoginAction.SHOW_LOGIN) {
-      return button.hoverEvent(Component.text("Для привязки войдите с паролем.", NamedTextColor.YELLOW));
+          .hoverEvent(Component.text("Как привязать сервис", NamedTextColor.YELLOW));
     }
     final var invitation = this.links.get().issue(player, provider.dbField, contact.url());
     if (invitation.isEmpty()) {
@@ -202,8 +198,8 @@ public final class SocialLinkMenu {
             .append(Component.text(lifetime, NamedTextColor.GRAY)));
   }
 
-  private enum LoginAction {
-    NONE, OPEN_MENU, SHOW_LOGIN
+  private enum View {
+    GREETING, COMMAND
   }
 
   private record Contact(Provider provider, String url) {
