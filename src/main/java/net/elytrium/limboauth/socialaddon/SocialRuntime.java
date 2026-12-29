@@ -17,6 +17,7 @@
 
 package net.elytrium.limboauth.socialaddon;
 
+import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -32,6 +33,7 @@ import org.slf4j.Logger;
 /** Owns one provider; another provider never waits for its network or retry. */
 final class SocialRuntime {
 
+  private static final long SHUTDOWN_GRACE_NANOS = TimeUnit.SECONDS.toNanos(1);
   private final String name;
   private final AbstractSocial social;
   private final boolean enabled;
@@ -168,10 +170,38 @@ final class SocialRuntime {
     }
   }
 
+  static void stopForShutdown(final List<SocialRuntime> providers, final LongSupplier clock) {
+    // A disconnect may already be sending a leave notification when Velocity begins shutdown.
+    final long deadline = clock.getAsLong() + SHUTDOWN_GRACE_NANOS;
+    providers.forEach(SocialRuntime::stopAccepting);
+    try {
+      for (final SocialRuntime provider : providers) {
+        final long remaining = deadline - clock.getAsLong();
+        if (remaining <= 0 || !provider.messages.awaitTermination(remaining, TimeUnit.NANOSECONDS)) {
+          break;
+        }
+      }
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+    } finally {
+      providers.forEach(SocialRuntime::closeProvider);
+    }
+  }
+
   void stop() {
+    this.stopAccepting();
+    this.closeProvider();
+  }
+
+  private void stopAccepting() {
     this.closed = true;
     this.started = false;
     this.lifecycle.shutdownNow();
+    this.messages.shutdown();
+    this.messages.getQueue().clear();
+  }
+
+  private void closeProvider() {
     this.messages.shutdownNow();
     this.social.stop();
   }

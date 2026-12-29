@@ -26,6 +26,7 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 import com.vk.api.sdk.exceptions.ApiException;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -179,6 +180,73 @@ class SocialRuntimeTest {
     } finally {
       release.countDown();
       runtime.stop();
+    }
+  }
+
+  @Test
+  void proxy_shutdown_finishes_active_sends_but_rejects_queued_and_new_messages() throws Exception {
+    final var first = new SocialRuntime("vk", new FakeSocial(), mock(Logger.class));
+    final var second = new SocialRuntime("telegram", new FakeSocial(), mock(Logger.class));
+    final var providers = List.of(first, second);
+    final var entered = new CountDownLatch(2);
+    final var release = new CountDownLatch(1);
+    final var delivered = new AtomicInteger();
+    try {
+      for (final var provider : providers) {
+        provider.tick();
+        provider.execute(social -> {
+          entered.countDown();
+          FakeSocial.waitFor(release);
+          if (!Thread.currentThread().isInterrupted() && social.isHealthy()) {
+            delivered.incrementAndGet();
+          }
+        });
+        provider.execute(ignored -> delivered.addAndGet(10));
+      }
+      assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+      final var shutdown = CompletableFuture.runAsync(() -> SocialRuntime.stopForShutdown(providers, System::nanoTime));
+      await().pollInterval(Duration.ofMillis(5)).atMost(Duration.ofSeconds(2)).until(() -> !first.isAvailable() && !second.isAvailable());
+      assertThat(shutdown.isDone()).isFalse();
+      assertThat(second.execute(ignored -> delivered.addAndGet(100))).isFalse();
+      release.countDown();
+      shutdown.get(2, TimeUnit.SECONDS);
+      assertThat(delivered.get()).isEqualTo(2);
+      assertThat(first.getSocial().isHealthy()).isFalse();
+      assertThat(second.getSocial().isHealthy()).isFalse();
+    } finally {
+      release.countDown();
+      providers.forEach(SocialRuntime::stop);
+    }
+  }
+
+  @Test
+  void expired_shutdown_budget_interrupts_pending_sends_and_closes_the_transports() throws Exception {
+    final var first = new SocialRuntime("vk", new FakeSocial(), mock(Logger.class));
+    final var second = new SocialRuntime("telegram", new FakeSocial(), mock(Logger.class));
+    final var providers = List.of(first, second);
+    final var entered = new CountDownLatch(2);
+    final var release = new CountDownLatch(1);
+    final var interrupted = new CountDownLatch(2);
+    final var clock = new AtomicLong();
+    try {
+      for (final var provider : providers) {
+        provider.tick();
+        provider.execute(ignored -> {
+          entered.countDown();
+          FakeSocial.waitFor(release);
+          if (Thread.currentThread().isInterrupted()) {
+            interrupted.countDown();
+          }
+        });
+      }
+      assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+      SocialRuntime.stopForShutdown(providers, () -> clock.getAndAdd(TimeUnit.SECONDS.toNanos(1)));
+      assertThat(interrupted.await(2, TimeUnit.SECONDS)).isTrue();
+      assertThat(first.getSocial().isHealthy()).isFalse();
+      assertThat(second.getSocial().isHealthy()).isFalse();
+    } finally {
+      release.countDown();
+      providers.forEach(SocialRuntime::stop);
     }
   }
 

@@ -154,6 +154,12 @@ public class SocialManager {
     this.status.stop();
   }
 
+  void stopForShutdown() {
+    this.stopped = true;
+    SocialRuntime.stopForShutdown(this.providers, System::nanoTime);
+    this.status.stop();
+  }
+
   public Optional<String> getPublicContact(String dbField) {
     if (this.stopped) {
       return Optional.empty();

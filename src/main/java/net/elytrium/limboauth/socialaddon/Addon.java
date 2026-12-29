@@ -19,6 +19,8 @@ package net.elytrium.limboauth.socialaddon;
 
 import com.google.inject.Inject;
 import com.velocitypowered.api.command.CommandManager;
+import com.velocitypowered.api.event.AwaitingEventExecutor;
+import com.velocitypowered.api.event.EventTask;
 import com.velocitypowered.api.event.PostOrder;
 import com.velocitypowered.api.event.Subscribe;
 import com.velocitypowered.api.event.player.ServerPreConnectEvent;
@@ -633,7 +635,8 @@ public class Addon {
     this.linkInvitationTask = this.server.getScheduler().buildTask(this, this.linkListener::retryPending)
         .repeat(2, TimeUnit.SECONDS).schedule();
     this.server.getEventManager().register(this, new ReloadListener(this));
-    this.server.getEventManager().register(this, ProxyShutdownEvent.class, this::onProxyShutdown);
+    final AwaitingEventExecutor<ProxyShutdownEvent> shutdown = event -> EventTask.async(this::onProxyShutdown);
+    this.server.getEventManager().register(this, ProxyShutdownEvent.class, shutdown);
 
     if (this.purgeCacheTask != null) {
       this.purgeCacheTask.cancel();
@@ -662,7 +665,7 @@ public class Addon {
     this.socialManager.start();
   }
 
-  private void onProxyShutdown(ProxyShutdownEvent event) {
+  private void onProxyShutdown() {
     if (this.identity != null) {
       this.identity.close();
     }
@@ -671,7 +674,7 @@ public class Addon {
       this.authListener.stop();
     }
     if (this.socialManager != null) {
-      this.socialManager.stop();
+      this.socialManager.stopForShutdown();
     }
     if (this.purgeCacheTask != null) {
       this.purgeCacheTask.cancel();
@@ -797,7 +800,7 @@ public class Addon {
     }
   }
 
-  private static class CachedRegisteredUser extends CachedUser {
+  private static final class CachedRegisteredUser extends CachedUser {
 
     private int registrationAmount;
 
