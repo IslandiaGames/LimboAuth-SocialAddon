@@ -27,17 +27,18 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BiConsumer;
 import java.util.stream.Collectors;
-import javax.security.auth.login.LoginException;
 import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.JDABuilder;
 import net.dv8tion.jda.api.entities.Activity;
 import net.dv8tion.jda.api.entities.Member;
 import net.dv8tion.jda.api.entities.Role;
 import net.dv8tion.jda.api.entities.User;
-import net.dv8tion.jda.api.events.ShutdownEvent;
+import net.dv8tion.jda.api.entities.UserSnowflake;
 import net.dv8tion.jda.api.events.StatusChangeEvent;
 import net.dv8tion.jda.api.events.interaction.component.ButtonInteractionEvent;
 import net.dv8tion.jda.api.events.message.MessageReceivedEvent;
+import net.dv8tion.jda.api.events.session.ShutdownEvent;
+import net.dv8tion.jda.api.exceptions.InvalidTokenException;
 import net.dv8tion.jda.api.hooks.ListenerAdapter;
 import net.dv8tion.jda.api.interactions.components.ActionRow;
 import net.dv8tion.jda.api.interactions.components.buttons.Button;
@@ -127,7 +128,7 @@ public class DiscordSocial extends AbstractSocial {
       CountDownLatch ready = new CountDownLatch(1);
       ListenerAdapter connection = connectionListener(ready, this::disableMemberCache);
       this.jda = jdaBuilder.addEventListeners(connection)
-          .disableCache(CacheFlag.ACTIVITY, CacheFlag.EMOTE, CacheFlag.CLIENT_STATUS, CacheFlag.ONLINE_STATUS)
+          .disableCache(CacheFlag.ACTIVITY, CacheFlag.EMOJI, CacheFlag.STICKER, CacheFlag.CLIENT_STATUS, CacheFlag.ONLINE_STATUS)
           .setActivity(this.activityEnabled ? Activity.of(this.activityType, this.activityName, this.activityUrl) : null)
           .setHttpClientBuilder(new OkHttpClient.Builder().connectTimeout(5, TimeUnit.SECONDS)
               .readTimeout(15, TimeUnit.SECONDS).callTimeout(20, TimeUnit.SECONDS))
@@ -143,7 +144,7 @@ public class DiscordSocial extends AbstractSocial {
           && DiscordRedirect.ready(this.jda, this.token, this.callback, this.redirectConfigured);
       this.setPublicContact("https://discord.com/users/" + this.jda.getSelfUser().getId());
       this.jda.removeEventListener(connection);
-    } catch (LoginException | InterruptedException | TimeoutException error) {
+    } catch (InvalidTokenException | InterruptedException | TimeoutException error) {
       if (error instanceof InterruptedException) {
         Thread.currentThread().interrupt();
       }
@@ -237,7 +238,7 @@ public class DiscordSocial extends AbstractSocial {
         .submit()
         .thenAccept(privateChannel -> privateChannel
             .sendMessage(content)
-            .setActionRows(actionRowList)
+            .setComponents(actionRowList)
             .submit()
             .exceptionally(e -> {
               if (Settings.IMP.MAIN.DEBUG) {
@@ -345,8 +346,8 @@ public class DiscordSocial extends AbstractSocial {
   }
 
   private enum RoleActionType {
-    ADDROLE((role, id) -> role.getGuild().addRoleToMember(id, role).queue()),
-    REMROLE((role, id) -> role.getGuild().removeRoleFromMember(id, role).queue());
+    ADDROLE((role, id) -> role.getGuild().addRoleToMember(UserSnowflake.fromId(id), role).queue()),
+    REMROLE((role, id) -> role.getGuild().removeRoleFromMember(UserSnowflake.fromId(id), role).queue());
 
     private final BiConsumer<Role, Long> doAction;
 

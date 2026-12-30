@@ -97,6 +97,10 @@ final class DiscordGuildSync implements AutoCloseable {
     }
   }
 
+  List<DiscordVoiceRooms.Option> panelChannels(String guildId) {
+    return this.rooms.panelChannels(guildId);
+  }
+
   List<DiscordVoiceRooms.Option> voiceChannels(String guildId) {
     return this.rooms.channels(guildId);
   }
@@ -123,9 +127,9 @@ final class DiscordGuildSync implements AutoCloseable {
       }
       if (client != this.attached) {
         if (this.attached != null) {
-          this.attached.removeEventListener(this.profiles, this.rooms, this.rooms.commands());
+          this.attached.removeEventListener(this.profiles, this.rooms, this.rooms.commands(), this.rooms.controls());
         }
-        client.addEventListener(this.profiles, this.rooms, this.rooms.commands());
+        client.addEventListener(this.profiles, this.rooms, this.rooms.commands(), this.rooms.controls());
         this.attached = client;
         this.requested.set(true);
       }
@@ -266,7 +270,7 @@ final class DiscordGuildSync implements AutoCloseable {
     this.rooms.close();
     this.profiles.close();
     if (this.attached != null) {
-      this.attached.removeEventListener(this.profiles, this.rooms, this.rooms.commands());
+      this.attached.removeEventListener(this.profiles, this.rooms, this.rooms.commands(), this.rooms.controls());
     }
   }
 }

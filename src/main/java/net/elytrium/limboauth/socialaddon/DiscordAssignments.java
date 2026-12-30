@@ -44,10 +44,10 @@ final class DiscordAssignments {
   private static final Assignment UNLINKED = new Assignment(Set.of(), "");
   private static final Grants NO_AWARDS = DiscordTopRoles.EMPTY.grants(Map.of());
   private static final long STAFF = Permission.getRaw(Permission.ADMINISTRATOR, Permission.MANAGE_SERVER, Permission.MANAGE_ROLES,
-      Permission.MANAGE_CHANNEL, Permission.MANAGE_WEBHOOKS, Permission.MANAGE_EMOTES_AND_STICKERS, Permission.KICK_MEMBERS, Permission.BAN_MEMBERS,
+      Permission.MANAGE_CHANNEL, Permission.MANAGE_WEBHOOKS, Permission.MANAGE_GUILD_EXPRESSIONS, Permission.KICK_MEMBERS, Permission.BAN_MEMBERS,
       Permission.NICKNAME_MANAGE, Permission.MODERATE_MEMBERS, Permission.MESSAGE_MANAGE, Permission.MANAGE_THREADS, Permission.VOICE_MUTE_OTHERS,
-      Permission.VOICE_DEAF_OTHERS, Permission.VOICE_MOVE_OTHERS, Permission.VIEW_AUDIT_LOGS, Permission.MESSAGE_MENTION_EVERYONE)
-      | (1L << 33); // Manage Events is absent from this JDA release.
+      Permission.VOICE_DEAF_OTHERS, Permission.VOICE_MOVE_OTHERS, Permission.VIEW_AUDIT_LOGS, Permission.MESSAGE_MENTION_EVERYONE,
+      Permission.MANAGE_EVENTS);
 
   private DiscordAssignments() {
   }

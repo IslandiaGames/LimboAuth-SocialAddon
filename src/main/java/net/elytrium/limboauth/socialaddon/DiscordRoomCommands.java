@@ -20,12 +20,14 @@ package net.elytrium.limboauth.socialaddon;
 import static net.elytrium.limboauth.socialaddon.DiscordAssignments.await;
 
 import java.util.List;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
 import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.entities.Member;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
 import net.dv8tion.jda.api.hooks.ListenerAdapter;
+import net.dv8tion.jda.api.interactions.InteractionContextType;
 import net.dv8tion.jda.api.interactions.commands.Command;
 import net.dv8tion.jda.api.interactions.commands.OptionType;
 import net.dv8tion.jda.api.interactions.commands.build.Commands;
@@ -43,7 +45,13 @@ final class DiscordRoomCommands extends ListenerAdapter {
   private static final int MAX_LIMIT = 99;
   private final Consumer<Request> handler;
 
-  record Request(Guild guild, Member actor, String channelId, String action, String name, int limit, String targetId, Consumer<String> reply) { }
+  record Request(Guild guild, Member actor, String channelId, String action, String name, int limit, String targetId,
+                 Consumer<String> reply, BooleanSupplier valid) {
+
+    Request(Guild guild, Member actor, String channelId, String action, String name, int limit, String targetId, Consumer<String> reply) {
+      this(guild, actor, channelId, action, name, limit, targetId, reply, () -> true);
+    }
+  }
 
   DiscordRoomCommands(Consumer<Request> handler) {
     this.handler = handler;
@@ -56,7 +64,7 @@ final class DiscordRoomCommands extends ListenerAdapter {
       existing.ifPresent(command -> await(guild.deleteCommandById(command.getId())));
       return;
     }
-    var desired = Commands.slash(COMMAND, "Управление своей голосовой комнатой").addSubcommands(
+    var desired = Commands.slash(COMMAND, "Управление своей голосовой комнатой").setContexts(InteractionContextType.GUILD).addSubcommands(
         new SubcommandData("name", "Переименовать комнату").addOption(OptionType.STRING, "value", "Новое название до 100 символов", true),
         new SubcommandData("limit", "Изменить лимит участников")
             .addOptions(new OptionData(OptionType.INTEGER, "value", "От 1 до 99 участников, 0 снимает лимит", true).setRequiredRange(0, MAX_LIMIT)),
@@ -93,6 +101,11 @@ final class DiscordRoomCommands extends ListenerAdapter {
     });
   }
 
+  static boolean validName(String raw) {
+    String name = raw.strip();
+    return !name.codePoints().allMatch(Character::isSpaceChar) && name.length() <= MAX_NAME && !UNSAFE_NAME.matcher(raw).find();
+  }
+
   private void dispatch(SlashCommandInteractionEvent event, Guild guild, Member actor, String channelId, Consumer<String> reply) {
     String action = event.getSubcommandName();
     String name = "";
@@ -102,7 +115,7 @@ final class DiscordRoomCommands extends ListenerAdapter {
       var option = event.getOption("value");
       String raw = option == null ? "" : option.getAsString();
       name = raw.strip();
-      if (name.codePoints().allMatch(Character::isSpaceChar) || name.length() > MAX_NAME || UNSAFE_NAME.matcher(raw).find()) {
+      if (!validName(raw)) {
         reply.accept("Введите название от 1 до 100 символов без упоминаний и управляющих символов.");
         return;
       }

@@ -271,11 +271,14 @@ public final class GameIdentity implements AutoCloseable {
       final var approved = body.has("approvalVersion") ? OptionalLong.of(version(body, "approvalVersion")) : OptionalLong.empty();
       return Map.of("nickname", this.gameLinks.discord(token, id, username, approved));
     }
-    if ("/v1/discord/roles".equals(path) || "/v1/discord/voice-channels".equals(path)) {
+    if ("/v1/discord/roles".equals(path) || "/v1/discord/voice-channels".equals(path) || "/v1/discord/panel-channels".equals(path)) {
       if (this.discord == null) {
         throw new IllegalStateException("Discord is disabled");
       }
       String guildId = DiscordSnapshot.id(body.get("guildId"));
+      if ("/v1/discord/panel-channels".equals(path)) {
+        return this.discord.panelChannels(guildId);
+      }
       return "/v1/discord/roles".equals(path) ? this.discord.roles(guildId) : this.discord.voiceChannels(guildId);
     }
     if ("/v1/discord/refresh".equals(path)) {

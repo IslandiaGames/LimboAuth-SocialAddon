@@ -25,18 +25,19 @@ import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.Permission;
 import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.entities.Member;
-import net.dv8tion.jda.api.entities.VoiceChannel;
+import net.dv8tion.jda.api.entities.channel.concrete.VoiceChannel;
 import net.dv8tion.jda.api.events.guild.voice.GuildVoiceUpdateEvent;
 import net.dv8tion.jda.api.hooks.ListenerAdapter;
 import net.dv8tion.jda.api.requests.GatewayIntent;
@@ -61,15 +62,17 @@ final class DiscordVoiceRooms extends ListenerAdapter implements AutoCloseable {
   private final Supplier<JDA> connection;
   private final Path file;
   private volatile Settings settings = Settings.DISABLED;
-  private volatile Set<String> tracked = Set.of();
+  private final DiscordRoomPanel panel;
+  private final DiscordRoomControls controls;
+  private volatile Map<String, String> owners = Map.of();
   private final Map<String, Long> moving = new HashMap<>();
   private final Map<String, Edit> edits = new HashMap<>();
   private DiscordRoomState state;
   private long nextSweep;
 
-  record Settings(String guildId, String channelId, int userLimit) {
+  record Settings(String guildId, String channelId, int userLimit, String panelChannelId) {
 
-    private static final Settings DISABLED = new Settings("", "", 0);
+    private static final Settings DISABLED = new Settings("", "", 0, "");
 
     static Settings parse(String guildId, JsonObject snapshot) {
       if (!snapshot.has("voiceRooms")) {
@@ -87,7 +90,13 @@ final class DiscordVoiceRooms extends ListenerAdapter implements AutoCloseable {
       if (limit == null || !limit.isNumber() || !limit.getAsString().matches("[0-9]{1,2}")) {
         throw new IllegalArgumentException("Invalid voice room limit");
       }
-      return new Settings(guildId, DiscordSnapshot.id(rooms.get("channelId")), limit.getAsInt());
+      String source = DiscordSnapshot.id(rooms.get("channelId"));
+      var value = rooms.get("panelChannelId");
+      String panel = value == null || DiscordSnapshot.string(value).isEmpty() ? "" : DiscordSnapshot.id(value);
+      if (source.equals(panel)) {
+        throw new IllegalArgumentException("Invalid Discord panel channel");
+      }
+      return new Settings(guildId, source, limit.getAsInt(), panel);
     }
   }
 
@@ -99,6 +108,16 @@ final class DiscordVoiceRooms extends ListenerAdapter implements AutoCloseable {
   DiscordVoiceRooms(Supplier<JDA> connection, Path file) {
     this.connection = connection;
     this.file = file;
+    this.panel = new DiscordRoomPanel(connection, file.resolveSibling("discord-room-panel.json"));
+    this.controls = new DiscordRoomControls(this::handle, this::owns, this.panel::matches);
+  }
+
+  DiscordRoomControls controls() {
+    return this.controls;
+  }
+
+  List<Option> panelChannels(String guildId) {
+    return this.panel.channels(guildId);
   }
 
   DiscordRoomCommands commands() {
@@ -113,6 +132,7 @@ final class DiscordVoiceRooms extends ListenerAdapter implements AutoCloseable {
     Settings updated;
     try {
       updated = Settings.parse(guildId, snapshot);
+      this.panel.select(updated.guildId(), updated.panelChannelId());
     } catch (RuntimeException error) {
       LOGGER.warn("Invalid Discord voice room settings, creation disabled");
       updated = Settings.DISABLED;
@@ -132,7 +152,7 @@ final class DiscordVoiceRooms extends ListenerAdapter implements AutoCloseable {
     if (guild == null) {
       throw new IllegalArgumentException("Unknown Discord guild");
     }
-    var managed = this.tracked;
+    var managed = this.owners.keySet();
     return guild.getVoiceChannels().stream().filter(channel -> !managed.contains(channel.getId())).map(channel -> {
       var category = channel.getParentCategory();
       return new Option(channel.getId(), channel.getName(), category == null ? "" : category.getName(), available(channel));
@@ -165,10 +185,10 @@ final class DiscordVoiceRooms extends ListenerAdapter implements AutoCloseable {
     var left = event.getChannelLeft();
     var joined = event.getChannelJoined();
     var current = this.settings;
-    if (joined != null && this.tracked.contains(joined.getId())) {
+    if (joined != null && this.owners.containsKey(joined.getId())) {
       this.submit(() -> this.observed(joined.getId(), event.getMember()));
     }
-    if (left != null && this.tracked.contains(left.getId())) {
+    if (left != null && this.owners.containsKey(left.getId())) {
       this.submit(() -> {
         this.observed(left.getId(), event.getMember());
         this.cleanup(left.getId());
@@ -191,6 +211,7 @@ final class DiscordVoiceRooms extends ListenerAdapter implements AutoCloseable {
     long now = System.nanoTime();
     if (this.nextSweep == 0 || now - this.nextSweep >= 0) {
       this.nextSweep = now + SWEEP_INTERVAL;
+      this.panel.maintain();
       this.submit(this::reconcile);
     }
   }
@@ -201,19 +222,10 @@ final class DiscordVoiceRooms extends ListenerAdapter implements AutoCloseable {
     if (client == null) {
       return;
     }
-    for (String id : this.tracked) {
-      var guild = client.getGuildById(this.state.get(id).guildId());
-      if (guild == null) {
-        continue;
-      }
-      var room = guild.getVoiceChannelById(id);
-      if (room == null || room.getMembers().isEmpty()) {
-        this.run(() -> this.cleanup(id), null);
-      } else {
-        this.moving.remove(id);
-      }
+    for (String id : this.owners.keySet()) {
+      this.run(() -> this.cleanup(id), null);
     }
-    if (!current.channelId().isEmpty() && !this.tracked.contains(current.channelId())) {
+    if (!current.channelId().isEmpty() && !this.owners.containsKey(current.channelId())) {
       var guild = client.getGuildById(current.guildId());
       var source = guild == null ? null : guild.getVoiceChannelById(current.channelId());
       if (source != null) {
@@ -241,7 +253,7 @@ final class DiscordVoiceRooms extends ListenerAdapter implements AutoCloseable {
   }
 
   private void enter(Guild guild, Member member, Settings expected) throws IOException {
-    if (member.getUser().isBot() || member.isPending() || !this.waiting(guild, member, expected) || this.tracked.contains(expected.channelId())) {
+    if (member.getUser().isBot() || member.isPending() || !this.waiting(guild, member, expected) || this.owners.containsKey(expected.channelId())) {
       return;
     }
     var source = guild.getVoiceChannelById(expected.channelId());
@@ -267,6 +279,9 @@ final class DiscordVoiceRooms extends ListenerAdapter implements AutoCloseable {
         var move = guild.moveVoiceMember(member, destination);
         await(move.addCheck(() -> this.waiting(guild, member, expected)));
         this.moving.put(destination.getId(), System.nanoTime() + GATEWAY_DELAY);
+        if (owned.isEmpty()) {
+          this.panel.notifyOwner(member, destination.getId());
+        }
         return;
       }
     } catch (RuntimeException error) {
@@ -317,6 +332,9 @@ final class DiscordVoiceRooms extends ListenerAdapter implements AutoCloseable {
     var room = guild.getVoiceChannelById(id);
     if (room != null) {
       if (!room.getMembers().isEmpty()) {
+        if (this.enabled(guild.getId()) && !this.pending(room)) {
+          this.transferIfAbsent(room, this.recover(room, saved));
+        }
         return;
       }
       var delete = room.delete();
@@ -331,7 +349,19 @@ final class DiscordVoiceRooms extends ListenerAdapter implements AutoCloseable {
 
   private void save(String channelId, Room room) throws IOException {
     this.state.update(this.file, channelId, room);
-    this.tracked = this.state.ids();
+    this.publishOwners();
+  }
+
+  private void publishOwners() {
+    var snapshot = new HashMap<String, String>();
+    for (String id : this.state.ids()) {
+      snapshot.put(id, this.state.get(id).ownerId());
+    }
+    this.owners = Map.copyOf(snapshot);
+  }
+
+  private boolean owns(String id, String actor) {
+    return !this.settings.channelId().isEmpty() && !id.equals(this.settings.channelId()) && actor.equals(this.owners.get(id));
   }
 
   void handle(Request request) {
@@ -342,20 +372,22 @@ final class DiscordVoiceRooms extends ListenerAdapter implements AutoCloseable {
 
   private boolean ownerPresent(Request request) {
     var guild = request.guild();
-    return this.current(guild) && this.enabled(guild.getId()) && !request.channelId().equals(this.settings.channelId())
+    return this.current(guild) && this.enabled(guild.getId()) && this.owns(request.channelId(), request.actor().getId())
+        && request.valid().getAsBoolean()
         && guild.getMemberById(request.actor().getId()) == request.actor() && present(request.actor(), request.channelId());
   }
 
   private String execute(Request request) throws IOException {
     var saved = this.state.get(request.channelId());
     var channel = request.guild().getVoiceChannelById(request.channelId());
-    if (saved == null || channel == null || !saved.guildId().equals(request.guild().getId())
-        || !saved.ownerId().equals(request.actor().getId()) || !this.ownerPresent(request)) {
+    if (saved == null || channel == null || !saved.guildId().equals(request.guild().getId()) || !this.current(request.guild())) {
       return "Управлять комнатой может только её владелец, пока он находится в ней.";
     }
-    var pending = this.edits.remove(channel.getId());
-    if (pending != null && System.nanoTime() - pending.deadline() < 0 && !pending.applied().test(channel)) {
-      this.edits.put(channel.getId(), pending);
+    saved = this.recover(channel, saved);
+    if (!this.ownerPresent(request)) {
+      return "Управлять комнатой может только её владелец, пока он находится в ней.";
+    }
+    if (this.pending(channel)) {
       return "Discord ещё обновляет комнату. Повторите команду через несколько секунд.";
     }
     switch (request.action()) {
@@ -373,10 +405,24 @@ final class DiscordVoiceRooms extends ListenerAdapter implements AutoCloseable {
         return this.kick(request);
       case "lock":
       case "unlock":
+      case "hide":
+      case "show":
+      case "allow":
+      case "deny":
+      case "transfer":
         return this.access(request, channel, saved);
       default:
         return "Неизвестная команда комнаты.";
     }
+  }
+
+  private boolean pending(VoiceChannel channel) {
+    var pending = this.edits.get(channel.getId());
+    if (pending != null && System.nanoTime() - pending.deadline() < 0 && !pending.applied().test(channel)) {
+      return true;
+    }
+    this.edits.remove(channel.getId());
+    return false;
   }
 
   private void expect(VoiceChannel channel, Predicate<VoiceChannel> applied) {
@@ -387,39 +433,136 @@ final class DiscordVoiceRooms extends ListenerAdapter implements AutoCloseable {
     var guild = request.guild();
     var target = guild.getMemberById(request.targetId());
     if (target == null || target.getId().equals(request.actor().getId()) || !present(target, request.channelId())
-        || target.hasPermission(Permission.ADMINISTRATOR) || target.getUser().isBot()) {
+        || protectedMember(target)) {
       return "Выберите другого участника своей комнаты.";
     }
     var kick = guild.kickVoiceMember(target);
     await(kick.addCheck(() -> this.ownerPresent(request) && guild.getMemberById(request.targetId()) == target
-        && present(target, request.channelId()) && !target.hasPermission(Permission.ADMINISTRATOR)));
+        && present(target, request.channelId()) && !protectedMember(target)));
     return "Участник отключён от комнаты.";
   }
 
+  private static boolean protectedMember(Member target) {
+    return target.getUser().isBot() || target.isOwner() || target.hasPermission(Permission.ADMINISTRATOR)
+        || target.hasPermission(Permission.MANAGE_SERVER) || target.hasPermission(Permission.MANAGE_CHANNEL)
+        || target.hasPermission(Permission.MANAGE_ROLES) || target.hasPermission(Permission.MODERATE_MEMBERS)
+        || target.hasPermission(Permission.VOICE_MOVE_OTHERS) || target.hasPermission(Permission.VOICE_MUTE_OTHERS)
+        || target.hasPermission(Permission.VOICE_DEAF_OTHERS);
+  }
+
+  private Room recover(VoiceChannel channel, Room saved) throws IOException {
+    var recovered = DiscordRoomAccess.recover(channel, saved);
+    if (recovered != saved) {
+      this.save(channel.getId(), recovered);
+    }
+    return recovered;
+  }
+
+  private boolean eligible(VoiceChannel room, Room saved, Member target) {
+    var rule = saved.members().get(target.getIdLong());
+    return !target.getUser().isBot() && !target.isPending() && present(target, room.getId())
+        && (rule == null || rule.granted()) && this.state.owned(saved.guildId(), target.getId()).isEmpty();
+  }
+
+  private void transferIfAbsent(VoiceChannel room, Room saved) throws IOException {
+    var guild = room.getGuild();
+    var owner = guild.getMemberById(saved.ownerId());
+    if (owner != null && present(owner, room.getId())) {
+      return;
+    }
+    for (var member : room.getMembers()) {
+      if (this.eligible(room, saved, member)) {
+        var plan = DiscordRoomAccess.plan(room, saved, "transfer", member.getIdLong());
+        if (!plan.next().ownerId().equals(saved.ownerId())) {
+          this.apply(room, saved, plan, () -> {
+            var previous = guild.getMemberById(saved.ownerId());
+            return this.current(guild) && this.enabled(guild.getId()) && !this.settings.channelId().equals(room.getId())
+                && guild.getVoiceChannelById(room.getId()) == room && (previous == null || !present(previous, room.getId()))
+                && present(member, room.getId());
+          });
+          return;
+        }
+      }
+    }
+  }
+
+  private static boolean canJoin(Guild guild, Member member, String sourceId) {
+    var source = guild.getVoiceChannelById(sourceId);
+    return source != null && member.hasPermission(source, Permission.VIEW_CHANNEL, Permission.VOICE_CONNECT);
+  }
+
   private String access(Request request, VoiceChannel channel, Room saved) throws IOException {
-    boolean lock = "lock".equals(request.action());
-    if (!lock && saved.beforeLock().isEmpty()) {
-      return "Комната уже открыта.";
+    String action = request.action();
+    if (request.targetId().isEmpty()) {
+      var plan = DiscordRoomAccess.plan(channel, saved, action, 0);
+      return this.apply(channel, saved, plan, () -> this.ownerPresent(request)) ? plan.message() : RETRY;
     }
-    long owner = request.actor().getIdLong();
-    var original = saved.beforeLock();
-    if (lock && !original.isEmpty()) {
-      return DiscordRoomAccess.matches(channel, owner, original, true)
-          ? "Комната уже закрыта." : "Права изменились. Сначала выполните /room unlock.";
+    var guild = request.guild();
+    var cached = guild.getMemberById(request.targetId());
+    boolean transfer = "transfer".equals(action);
+    var target = cached == null && !transfer ? await(guild.retrieveMemberById(request.targetId())) : cached;
+    if (target == null || target.getUser().isBot() || target.isPending() || target.getId().equals(request.actor().getId())) {
+      return "Выберите другого участника сервера.";
     }
-    if (original.isEmpty()) {
-      original = DiscordRoomAccess.capture(channel, owner);
-      this.save(channel.getId(), new Room(saved.guildId(), saved.ownerId(), original));
+    boolean deny = "deny".equals(action);
+    if (deny && protectedMember(target)) {
+      return "Нельзя ограничить доступ администрации.";
     }
-    var update = DiscordRoomAccess.change(channel, owner, original, lock);
-    update.addCheck(() -> this.ownerPresent(request));
-    await(update);
-    var snapshot = original;
-    this.expect(channel, updated -> DiscordRoomAccess.matches(updated, owner, snapshot, lock));
-    if (!lock) {
-      this.save(channel.getId(), new Room(saved.guildId(), saved.ownerId(), Map.of()));
+    if (transfer && !this.eligible(channel, saved, target)) {
+      return "Выберите участника этой комнаты, у которого ещё нет своей комнаты.";
     }
-    return lock ? "Вход в комнату закрыт." : "Вход в комнату открыт.";
+    if ("allow".equals(action) && !canJoin(guild, target, this.settings.channelId())) {
+      return "Участнику недоступен канал создания комнат.";
+    }
+    var plan = DiscordRoomAccess.plan(channel, saved, action, target.getIdLong());
+    boolean applied = this.apply(channel, saved, plan, () -> this.ownerPresent(request)
+        && (!transfer || present(target, channel.getId())) && (!deny || !protectedMember(target))
+        && (!"allow".equals(action) || canJoin(guild, target, this.settings.channelId())));
+    if (!applied) {
+      return RETRY;
+    }
+    var rule = plan.next().members().get(target.getIdLong());
+    if (deny && rule != null && !rule.granted() && present(target, channel.getId())
+        && this.ownerPresent(request) && !protectedMember(target)) {
+      try {
+        this.kick(request);
+      } catch (RuntimeException error) {
+        return plan.message() + " Не удалось отключить участника.";
+      }
+    }
+    return plan.message();
+  }
+
+  private boolean apply(VoiceChannel channel, Room saved, DiscordRoomAccess.Plan plan, BooleanSupplier valid) throws IOException {
+    String id = channel.getId();
+    if (!valid.getAsBoolean()) {
+      return false;
+    }
+    if (!plan.prepared().equals(saved)) {
+      this.save(id, plan.prepared());
+    }
+    var change = plan.change();
+    if (change != null) {
+      this.expect(channel, plan::matches);
+      try {
+        await(change.addCheck(valid));
+      } catch (CancellationException cancelled) {
+        this.edits.remove(id);
+        this.save(id, saved);
+        return false;
+      }
+      this.expect(channel, plan::matches);
+    }
+    if (!plan.next().equals(plan.prepared())) {
+      this.save(id, plan.next());
+    }
+    if (!saved.ownerId().equals(plan.next().ownerId())) {
+      var owner = channel.getGuild().getMemberById(plan.next().ownerId());
+      if (owner != null) {
+        this.panel.notifyOwner(owner, id);
+      }
+    }
+    return true;
   }
 
   private boolean submit(Task task) {
@@ -439,7 +582,7 @@ final class DiscordVoiceRooms extends ListenerAdapter implements AutoCloseable {
     try {
       if (this.state == null) {
         this.state = DiscordRoomState.load(this.file);
-        this.tracked = this.state.ids();
+        this.publishOwners();
       }
       task.run();
     } catch (IOException | RuntimeException error) {
@@ -460,6 +603,7 @@ final class DiscordVoiceRooms extends ListenerAdapter implements AutoCloseable {
   @Override
   public void close() {
     this.settings = Settings.DISABLED;
+    this.panel.close();
     this.worker.shutdownNow();
   }
 }

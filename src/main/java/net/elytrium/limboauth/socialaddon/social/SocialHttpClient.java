@@ -51,10 +51,11 @@ public final class SocialHttpClient implements AutoCloseable {
 
   HttpResponse executeResponse(Request request) throws IOException {
     try (Response response = this.client.newCall(request).execute()) {
-      if (response.body() == null) {
+      var body = response.body();
+      if (body == null) {
         throw new IOException("Social API request failed: HTTP " + response.code());
       }
-      byte[] bytes = response.body().byteStream().readNBytes(RESPONSE_LIMIT + 1);
+      byte[] bytes = body.byteStream().readNBytes(RESPONSE_LIMIT + 1);
       if (bytes.length > RESPONSE_LIMIT) {
         throw new IOException("Social API response exceeds size limit");
       }

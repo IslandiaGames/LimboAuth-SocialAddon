@@ -30,14 +30,38 @@ final class DiscordRoomState {
 
   private final Map<String, Room> rooms = new HashMap<>();
 
-  record Room(String guildId, String ownerId, Map<Long, Access> beforeLock) {
+  record Room(String guildId, String ownerId, Map<Long, Access> beforeLock, Map<Long, Access> beforeHide,
+              Map<Long, MemberRule> members, Pending pending) {
+
+    Room(String guildId, String ownerId, Map<Long, Access> beforeLock) {
+      this(guildId, ownerId, beforeLock, Map.of(), Map.of(), null);
+    }
 
     Room {
       beforeLock = Map.copyOf(beforeLock);
+      // Older registries only stored the connect permission before a lock.
+      beforeHide = beforeHide == null ? Map.of() : Map.copyOf(beforeHide);
+      members = members == null ? Map.of() : Map.copyOf(members);
+    }
+
+    Room prepare(Room next, Map<Long, Delta> changes) {
+      return new Room(this.guildId, this.ownerId, this.beforeLock, this.beforeHide, this.members, new Pending(next, changes));
     }
   }
 
   record Access(boolean member, boolean allowed, boolean denied) { }
+
+  record MemberRule(boolean granted, boolean visibleBefore) { }
+
+  record Delta(boolean member, long mask, long allow, long deny) { }
+
+  // A crash between Discord's response and the registry commit must not grant ownership twice.
+  record Pending(Room next, Map<Long, Delta> changes) {
+
+    Pending {
+      changes = Map.copyOf(changes);
+    }
+  }
 
   static DiscordRoomState load(Path file) throws IOException {
     if (Files.notExists(file)) {
@@ -52,6 +76,11 @@ final class DiscordRoomState {
         Room room = entry.getValue();
         if (room == null || !valid(entry.getKey()) || !valid(room.guildId()) || !valid(room.ownerId())) {
           throw new IOException("Invalid Discord room");
+        }
+        var pending = room.pending();
+        if (pending != null && (pending.next() == null || !room.guildId().equals(pending.next().guildId())
+            || !valid(pending.next().ownerId()) || pending.next().pending() != null || pending.changes().isEmpty())) {
+          throw new IOException("Invalid Discord room update");
         }
       }
       return state;

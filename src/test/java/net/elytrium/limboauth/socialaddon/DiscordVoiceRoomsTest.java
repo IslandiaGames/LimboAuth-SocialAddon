@@ -27,6 +27,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -40,13 +41,14 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.Permission;
-import net.dv8tion.jda.api.entities.Category;
 import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.entities.GuildVoiceState;
 import net.dv8tion.jda.api.entities.Member;
 import net.dv8tion.jda.api.entities.PermissionOverride;
 import net.dv8tion.jda.api.entities.User;
-import net.dv8tion.jda.api.entities.VoiceChannel;
+import net.dv8tion.jda.api.entities.channel.concrete.Category;
+import net.dv8tion.jda.api.entities.channel.concrete.VoiceChannel;
+import net.dv8tion.jda.api.entities.channel.unions.AudioChannelUnion;
 import net.dv8tion.jda.api.events.guild.voice.GuildVoiceUpdateEvent;
 import net.dv8tion.jda.api.managers.channel.concrete.VoiceChannelManager;
 import net.dv8tion.jda.api.requests.GatewayIntent;
@@ -71,8 +73,8 @@ class DiscordVoiceRoomsTest {
   private final JDA client = mock(JDA.class);
   private final Guild guild = mock(Guild.class);
   private final Category category = mock(Category.class);
-  private final VoiceChannel source = mock(VoiceChannel.class);
-  private final VoiceChannel room = mock(VoiceChannel.class);
+  private final VoiceChannel source = mock(VoiceChannel.class, withSettings().extraInterfaces(AudioChannelUnion.class));
+  private final VoiceChannel room = mock(VoiceChannel.class, withSettings().extraInterfaces(AudioChannelUnion.class));
   private final VoiceChannelManager manager = mock(VoiceChannelManager.class, RETURNS_SELF);
   private final Member bot = mock(Member.class);
   private final Member owner = mock(Member.class);
@@ -116,6 +118,7 @@ class DiscordVoiceRoomsTest {
     when(this.owner.getVoiceState()).thenReturn(this.voice);
     when(this.guild.getMemberById("50")).thenReturn(this.guest);
     when(this.guest.getId()).thenReturn("50");
+    when(this.guest.getIdLong()).thenReturn(50L);
     when(this.guest.getUser()).thenReturn(mock(User.class));
     when(this.guest.getVoiceState()).thenReturn(this.otherVoice);
   }
@@ -128,7 +131,7 @@ class DiscordVoiceRoomsTest {
   @Test
   void old_staff_is_disabled_and_invalid_config_never_activates_creation() {
     assertThat(Settings.parse("10", new JsonObject()).channelId()).isEmpty();
-    assertThat(Settings.parse("10", settings())).isEqualTo(new Settings("10", "20", 5));
+    assertThat(Settings.parse("10", settings())).isEqualTo(new Settings("10", "20", 5, ""));
     var malformed = settings();
     malformed.getAsJsonObject("voiceRooms").addProperty("userLimit", 100);
     assertThatThrownBy(() -> Settings.parse("10", malformed)).isInstanceOf(IllegalArgumentException.class);
@@ -142,11 +145,11 @@ class DiscordVoiceRoomsTest {
     final var create = this.creation();
     var restriction = override(60L, false, 0, SPEAK);
     when(this.source.getPermissionOverrides()).thenReturn(List.of(restriction));
-    when(this.voice.getChannel()).thenReturn(this.source);
+    when(this.voice.getChannel()).thenReturn((AudioChannelUnion) this.source);
     var move = completed();
     when(this.guild.moveVoiceMember(this.owner, this.room)).thenReturn(move);
     when(move.submit()).thenAnswer(invocation -> {
-      when(this.voice.getChannel()).thenReturn(this.room);
+      when(this.voice.getChannel()).thenReturn((AudioChannelUnion) this.room);
       return CompletableFuture.completedFuture(null);
     });
     this.rooms.select("10", settings());
@@ -179,7 +182,7 @@ class DiscordVoiceRoomsTest {
   @Test
   void delayed_gateway_event_does_not_duplicate_a_move_or_delete_the_destination() throws Exception {
     this.creation();
-    when(this.voice.getChannel()).thenReturn(this.source);
+    when(this.voice.getChannel()).thenReturn((AudioChannelUnion) this.source);
     when(this.owner.hasPermission(this.room, Permission.VIEW_CHANNEL, Permission.VOICE_CONNECT)).thenReturn(true);
     var move = completed();
     when(this.guild.moveVoiceMember(this.owner, this.room)).thenReturn(move);
@@ -207,7 +210,7 @@ class DiscordVoiceRoomsTest {
   @Test
   void failed_move_rolls_back_empty_room_without_deleting_source() {
     this.creation();
-    when(this.voice.getChannel()).thenReturn(this.source);
+    when(this.voice.getChannel()).thenReturn((AudioChannelUnion) this.source);
     var move = completed();
     when(move.submit()).thenReturn(CompletableFuture.failedFuture(new IllegalStateException()));
     when(this.guild.moveVoiceMember(this.owner, this.room)).thenReturn(move);
@@ -226,10 +229,10 @@ class DiscordVoiceRoomsTest {
   void missing_permissions_bots_and_stale_joins_do_not_create_channels() throws Exception {
     this.rooms.select("10", settings());
     var join = this.event(null, this.source);
-    when(this.voice.getChannel()).thenReturn(this.room);
+    when(this.voice.getChannel()).thenReturn((AudioChannelUnion) this.room);
     this.rooms.onGuildVoiceUpdate(join);
     this.command(this.owner, "name", "");
-    when(this.voice.getChannel()).thenReturn(this.source);
+    when(this.voice.getChannel()).thenReturn((AudioChannelUnion) this.source);
     when(this.owner.getUser().isBot()).thenReturn(true);
     this.rooms.onGuildVoiceUpdate(join);
     this.command(this.owner, "name", "");
@@ -270,17 +273,17 @@ class DiscordVoiceRoomsTest {
     verify(this.manager).setUserLimit(7);
     when(this.room.getUserLimit()).thenReturn(7);
     this.command(this.owner, "kick", "40");
-    when(this.otherVoice.getChannel()).thenReturn(this.source);
+    when(this.otherVoice.getChannel()).thenReturn((AudioChannelUnion) this.source);
     this.command(this.owner, "kick", "50");
     verify(this.guild, never()).kickVoiceMember(any());
-    when(this.otherVoice.getChannel()).thenReturn(this.room);
+    when(this.otherVoice.getChannel()).thenReturn((AudioChannelUnion) this.room);
     var kick = completed();
     when(this.guild.kickVoiceMember(this.guest)).thenReturn(kick);
     assertThat(this.command(this.owner, "kick", "50")).contains("отключён");
     var check = ArgumentCaptor.forClass(BooleanSupplier.class);
     verify(kick).addCheck(check.capture());
     assertThat(check.getValue().getAsBoolean()).isTrue();
-    when(this.otherVoice.getChannel()).thenReturn(this.source);
+    when(this.otherVoice.getChannel()).thenReturn((AudioChannelUnion) this.source);
     assertThat(check.getValue().getAsBoolean()).isFalse();
   }
 
@@ -312,11 +315,110 @@ class DiscordVoiceRoomsTest {
     assertThat(DiscordRoomState.load(this.file).get("30").beforeLock()).isEmpty();
   }
 
+  @Test
+  void panel_is_optional_and_cannot_reuse_the_voice_lobby_id() {
+    var snapshot = settings();
+    var config = snapshot.getAsJsonObject("voiceRooms");
+    config.addProperty("panelChannelId", "77");
+    assertThat(Settings.parse("10", snapshot).panelChannelId()).isEqualTo("77");
+    config.addProperty("panelChannelId", "20");
+    assertThatThrownBy(() -> Settings.parse("10", snapshot)).isInstanceOf(IllegalArgumentException.class);
+    config.addProperty("panelChannelId", "");
+    assertThat(Settings.parse("10", snapshot).panelChannelId()).isEmpty();
+  }
+
+  @Test
+  void disabled_panel_rejects_an_already_queued_action_without_disabling_room_commands() throws Exception {
+    this.restore();
+    var reply = new CompletableFuture<String>();
+    this.rooms.handle(new Request(this.guild, this.owner, "30", "hide", "", 0, "", reply::complete, () -> false));
+    assertThat(reply.get(5, TimeUnit.SECONDS)).contains("владелец");
+    verify(this.manager, never()).submit();
+    assertThat(this.command(this.owner, "name", "")).contains("изменено");
+  }
+
+  @Test
+  void transferring_control_requires_a_present_guest_and_immediately_revokes_the_previous_owner() throws Exception {
+    this.restore();
+    when(this.otherVoice.getChannel()).thenReturn((AudioChannelUnion) this.source);
+    assertThat(this.command(this.owner, "transfer", "50")).contains("Выберите");
+    when(this.otherVoice.getChannel()).thenReturn((AudioChannelUnion) this.room);
+    assertThat(this.command(this.owner, "transfer", "50")).contains("передано");
+    assertThat(DiscordRoomState.load(this.file).get("30").ownerId()).isEqualTo("50");
+    assertThat(this.command(this.owner, "name", "")).contains("владелец");
+    assertThat(this.command(this.guest, "name", "")).contains("изменено");
+    verify(this.manager).setName("Друзья");
+  }
+
+  @Test
+  void leaving_transfers_ownership_once_and_keeps_the_occupied_room() throws Exception {
+    this.restore();
+    this.command(this.guest, "name", "");
+    when(this.voice.getChannel()).thenReturn(null);
+    when(this.room.getMembers()).thenReturn(List.of(this.guest));
+    this.rooms.onGuildVoiceUpdate(this.event(this.room, null));
+    this.rooms.onGuildVoiceUpdate(this.event(this.room, null));
+    assertThat(this.command(this.guest, "name", "")).contains("изменено");
+    assertThat(DiscordRoomState.load(this.file).get("30").ownerId()).isEqualTo("50");
+    verify(this.room, never()).delete();
+  }
+
+  @Test
+  void bot_cannot_inherit_the_room_even_after_a_restart() throws Exception {
+    new DiscordRoomState().update(this.file, "30", new Room("10", "40", Map.of()));
+    when(this.room.getMembers()).thenReturn(List.of(this.guest));
+    when(this.otherVoice.getChannel()).thenReturn((AudioChannelUnion) this.room);
+    when(this.guest.getUser().isBot()).thenReturn(true);
+    this.rooms.select("10", settings());
+    assertThat(this.command(this.guest, "name", "")).contains("владелец");
+    assertThat(DiscordRoomState.load(this.file).get("30").ownerId()).isEqualTo("40");
+    verify(this.room, never()).delete();
+  }
+
+  @Test
+  void guests_cannot_bypass_lobby_restrictions_and_moderators_cannot_be_removed() throws Exception {
+    this.restore();
+    assertThat(this.command(this.owner, "allow", "50")).contains("недоступен");
+    when(this.guest.hasPermission(Permission.VOICE_MOVE_OTHERS)).thenReturn(true);
+    assertThat(this.command(this.owner, "deny", "50")).contains("администрации");
+    this.command(this.owner, "kick", "50");
+    verify(this.guild, never()).kickVoiceMember(any());
+    verify(this.manager, never()).submit();
+  }
+
+  @Test
+  void personal_denial_prevents_reentry_and_only_disconnects_inside_this_room() throws Exception {
+    this.restore();
+    var kick = completed();
+    when(this.guild.kickVoiceMember(this.guest)).thenReturn(kick);
+    assertThat(this.command(this.owner, "deny", "50")).contains("запрещён");
+    verify(this.manager).putMemberPermissionOverride(50L, 0, CONNECT);
+    verify(kick).submit();
+    assertThat(DiscordRoomState.load(this.file).get("30").members().get(50L).granted()).isFalse();
+    var check = ArgumentCaptor.forClass(BooleanSupplier.class);
+    verify(kick).addCheck(check.capture());
+    when(this.otherVoice.getChannel()).thenReturn((AudioChannelUnion) this.source);
+    assertThat(check.getValue().getAsBoolean()).isFalse();
+  }
+
+  @Test
+  void cancelled_permission_change_neither_kicks_the_guest_nor_leaves_an_unconfirmed_ban() throws Exception {
+    this.restore();
+    var cancelled = new CompletableFuture<Void>();
+    cancelled.cancel(false);
+    when(this.manager.submit()).thenReturn(cancelled);
+    assertThat(this.command(this.owner, "deny", "50")).contains("Не удалось");
+    verify(this.guild, never()).kickVoiceMember(any());
+    var saved = DiscordRoomState.load(this.file).get("30");
+    assertThat(saved.members()).isEmpty();
+    assertThat(saved.pending()).isNull();
+  }
+
   private void restore() throws Exception {
     new DiscordRoomState().update(this.file, "30", new Room("10", "40", Map.of()));
     when(this.room.getMembers()).thenReturn(List.of(this.owner, this.guest));
-    when(this.voice.getChannel()).thenReturn(this.room);
-    when(this.otherVoice.getChannel()).thenReturn(this.room);
+    when(this.voice.getChannel()).thenReturn((AudioChannelUnion) this.room);
+    when(this.otherVoice.getChannel()).thenReturn((AudioChannelUnion) this.room);
     this.rooms.select("10", settings());
   }
 
@@ -324,8 +426,8 @@ class DiscordVoiceRoomsTest {
     var event = mock(GuildVoiceUpdateEvent.class);
     when(event.getGuild()).thenReturn(this.guild);
     when(event.getMember()).thenReturn(this.owner);
-    when(event.getChannelLeft()).thenReturn(from);
-    when(event.getChannelJoined()).thenReturn(to);
+    when(event.getChannelLeft()).thenReturn((AudioChannelUnion) from);
+    when(event.getChannelJoined()).thenReturn((AudioChannelUnion) to);
     return event;
   }
 

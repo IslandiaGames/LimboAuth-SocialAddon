@@ -1,7 +1,7 @@
 # Islandia SocialAddon
 
 Fork of Elytrium LimboAuth SocialAddon, based on commit
-`1bd5d1a332f4ffc42bc1c84299e4c00cbab7093d`. Version: `1.0.11-islandia.16`.
+`1bd5d1a332f4ffc42bc1c84299e4c00cbab7093d`. Version: `1.0.11-islandia.18`.
 
 ## Build and verification
 
@@ -209,7 +209,7 @@ The existing mock tests do not establish an end-to-end login latency improvement
 
 Build the fork with the pinned wrapper using JDK 21:
 `bash gradlew test check shadowJar`. Copy
-`build/libs/LimboAuth-SocialAddon-1.0.11-islandia.16.jar` into the disposable Velocity
+`build/libs/LimboAuth-SocialAddon-1.0.11-islandia.18.jar` into the disposable Velocity
 template's `plugins` directory, together with the matching SocialAddon config.
 The selector checks the actual plugin ID/version before removing previous copies.
 Changing source/version files alone does not update the deployed plugin. A
@@ -238,3 +238,24 @@ LuckPerms messaging leave delivery pending for retry.
 
 GNU Affero General Public License v3 or later; original copyright is retained.
 See `LICENSE` and the headers of source files.
+
+## Private voice rooms
+
+In Staff, open Discord, enable private voice rooms, choose the voice lobby and
+optionally choose an existing text channel for the shared controls. The bot needs
+View Channel, Send Messages and Read Message History in that text channel.
+Members need to be able to read it. The default for new rooms is four seats.
+A limit of 0 removes the cap.
+
+One panel serves all owners. The bot sends the creator a private link when
+possible. Owners can also use the panel directly or keep using `/room` with
+DMs disabled. Button replies and member pickers are private. Only the current
+owner in the room can make changes. Closing affects entry and hiding affects
+visibility. A personal invitation grants both. A ban prevents re-entry and
+disconnects the guest, while a kick only disconnects them. The owner can pass
+control to an eligible guest. Leaving transfers ownership automatically when
+another eligible guest remains. Empty rooms are removed.
+
+Keep `discord-voice-rooms.json` and `discord-room-panel.json` in the addon data
+directory across restarts. Clearing the panel channel in Staff removes the bot's
+panel and keeps the voice lobby and slash command active.
