@@ -414,6 +414,84 @@ class DiscordVoiceRoomsTest {
     assertThat(saved.pending()).isNull();
   }
 
+  @Test
+  void lost_transfer_reply_does_not_create_a_second_room_before_the_gateway_catches_up() throws Exception {
+    this.restore();
+    this.loseTransferReply();
+    var join = this.guestInLobby();
+    this.rooms.onGuildVoiceUpdate(join);
+    this.command(this.owner, "limit", "");
+    verify(this.guild, never()).createVoiceChannel(anyString(), any());
+    verify(this.guild, never()).moveVoiceMember(any(), any());
+    var ownerAccess = override(40L, true, 0, CONNECT);
+    var guestAccess = override(50L, true, CONNECT, 0);
+    when(this.room.getPermissionOverrides()).thenReturn(List.of(ownerAccess, guestAccess));
+    when(this.guest.hasPermission(this.room, Permission.VIEW_CHANNEL, Permission.VOICE_CONNECT)).thenReturn(true);
+    var move = completed();
+    when(this.guild.moveVoiceMember(this.guest, this.room)).thenReturn(move);
+    this.rooms.onGuildVoiceUpdate(join);
+    this.command(this.owner, "limit", "");
+    verify(this.guild, never()).createVoiceChannel(anyString(), any());
+    verify(move).submit();
+    assertThat(DiscordRoomState.load(this.file).owned("10", "50")).isEqualTo("30");
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void an_unapplied_transfer_does_not_reserve_the_guest_indefinitely_after_restart() throws Exception {
+    this.restore();
+    this.loseTransferReply();
+    this.rooms.close();
+    this.rooms = new DiscordVoiceRooms(() -> this.client, this.file);
+    var guestRoom = mock(VoiceChannel.class);
+    when(guestRoom.getId()).thenReturn("31");
+    var create = (ChannelAction<VoiceChannel>) mock(ChannelAction.class, RETURNS_SELF);
+    when(create.submit()).thenReturn(CompletableFuture.completedFuture(guestRoom));
+    when(this.guild.createVoiceChannel("🔊・Комната guest", this.category)).thenReturn(create);
+    var move = completed();
+    when(this.guild.moveVoiceMember(this.guest, guestRoom)).thenReturn(move);
+    var join = this.guestInLobby();
+    this.rooms.select("10", settings());
+    this.rooms.onGuildVoiceUpdate(join);
+    this.command(this.owner, "limit", "");
+    verify(move).submit();
+    var registry = DiscordRoomState.load(this.file);
+    assertThat(registry.owned("10", "50")).isEqualTo("31");
+    var saved = registry.get("30");
+    assertThat(saved.ownerId()).isEqualTo("40");
+    assertThat(saved.pending()).isNull();
+  }
+
+  @Test
+  void channel_moderators_are_protected_even_without_global_move_permissions() throws Exception {
+    this.restore();
+    when(this.guest.hasPermission(this.room, Permission.VOICE_MOVE_OTHERS)).thenReturn(true);
+    this.command(this.owner, "kick", "50");
+    assertThat(this.command(this.owner, "deny", "50")).contains("администрации");
+    verify(this.guild, never()).kickVoiceMember(any());
+    verify(this.manager, never()).submit();
+  }
+
+  private void loseTransferReply() throws Exception {
+    assertThat(this.command(this.owner, "lock", "")).contains("закрыт");
+    var everyone = override(10L, false, 0, CONNECT);
+    var ownerAccess = override(40L, true, CONNECT, 0);
+    var botAccess = override(99L, true, CONNECT, 0);
+    when(this.room.getPermissionOverrides()).thenReturn(List.of(everyone, ownerAccess, botAccess));
+    when(this.manager.submit()).thenReturn(CompletableFuture.failedFuture(new IllegalStateException()));
+    assertThat(this.command(this.owner, "transfer", "50")).contains("Не удалось");
+    assertThat(DiscordRoomState.load(this.file).get("30").pending().next().ownerId()).isEqualTo("50");
+  }
+
+  private GuildVoiceUpdateEvent guestInLobby() {
+    when(this.guest.getEffectiveName()).thenReturn("guest");
+    when(this.otherVoice.getChannel()).thenReturn((AudioChannelUnion) this.source);
+    when(this.room.getMembers()).thenReturn(List.of(this.owner));
+    var join = this.event(null, this.source);
+    when(join.getMember()).thenReturn(this.guest);
+    return join;
+  }
+
   private void restore() throws Exception {
     new DiscordRoomState().update(this.file, "30", new Room("10", "40", Map.of()));
     when(this.room.getMembers()).thenReturn(List.of(this.owner, this.guest));

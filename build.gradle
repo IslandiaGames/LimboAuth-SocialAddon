@@ -9,7 +9,7 @@ plugins {
 }
 
 setGroup("net.elytrium")
-setVersion("1.0.11-islandia.18")
+setVersion("1.0.11-islandia.19")
 
 compileJava {
     getOptions().setEncoding("UTF-8")

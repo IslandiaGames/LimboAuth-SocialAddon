@@ -147,11 +147,12 @@ final class DiscordRoomAccess {
   private Plan allow(long target) {
     var previous = this.members.get(target);
     var visibility = this.baseline(target, VIEW, this.beforeHide);
-    if (visibility.denied() || this.baseline(target, CONNECT, this.beforeLock).denied() && (previous == null || previous.granted())) {
+    boolean roomBan = previous != null && !previous.granted() && !previous.deniedBefore();
+    if (visibility.denied() || !roomBan && this.baseline(target, CONNECT, this.beforeLock).denied()) {
       return this.unchanged(RESTRICTED);
     }
     boolean visibleBefore = this.invited(target) ? previous.visibleBefore() : visibility.allowed();
-    this.members.put(target, new MemberRule(true, visibleBefore));
+    this.members.put(target, new MemberRule(true, visibleBefore, false));
     this.beforeLock.remove(target);
     this.beforeHide.remove(target);
     this.set(target, CONNECT | VIEW, new Access(true, true, false));
@@ -159,7 +160,9 @@ final class DiscordRoomAccess {
   }
 
   private Plan deny(long target) {
-    if (this.baseline(target, CONNECT, this.beforeLock).denied()) {
+    // A moderator may have blocked entry after the invitation. Revoke the invitation without taking ownership of that ban.
+    boolean deniedBefore = this.baseline(target, CONNECT, this.beforeLock).denied();
+    if (deniedBefore && !this.invited(target)) {
       return this.unchanged("Вход для этого участника уже запрещён.");
     }
     if (this.invited(target) && this.read(target, VIEW).allowed()) {
@@ -173,7 +176,7 @@ final class DiscordRoomAccess {
         this.set(target, VIEW, previous);
       }
     }
-    this.members.put(target, new MemberRule(false, false));
+    this.members.put(target, new MemberRule(false, false, deniedBefore));
     this.beforeLock.remove(target);
     this.set(target, CONNECT, new Access(true, false, true));
     return this.finish(this.owner, "Вход в комнату для участника запрещён.");

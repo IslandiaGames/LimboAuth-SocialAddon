@@ -37,6 +37,8 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.Permission;
 import net.dv8tion.jda.api.entities.Guild;
@@ -262,11 +264,17 @@ class DiscordRoomPanelTest {
 
     try (var panel = new DiscordRoomPanel(() -> this.client, this.file)) {
       panel.select("10", "20");
-      panel.notifyOwner(owner, "50");
+      var stillOwner = new AtomicBoolean(true);
+      panel.notifyOwner(owner, "50", stillOwner::get);
       await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> verify(direct).submit());
       var row = ArgumentCaptor.forClass(ActionRow.class);
       verify(direct).setComponents(row.capture());
       verify(direct).setAllowedMentions(Set.of());
+      var check = ArgumentCaptor.forClass(BooleanSupplier.class);
+      verify(direct).addCheck(check.capture());
+      assertThat(check.getValue().getAsBoolean()).isTrue();
+      stillOwner.set(false);
+      assertThat(check.getValue().getAsBoolean()).isFalse();
       assertThat(row.getValue().getButtons().get(0).getUrl()).isEqualTo("https://discord.com/channels/10/20/30");
       verify(this.channel).sendMessage(anyString());
     }

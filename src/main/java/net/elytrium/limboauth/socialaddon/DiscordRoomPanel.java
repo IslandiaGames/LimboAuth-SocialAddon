@@ -25,6 +25,7 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.Permission;
@@ -122,7 +123,7 @@ final class DiscordRoomPanel implements AutoCloseable {
     this.messages.retire(client, target.channelId(), () -> this.current(target, client));
   }
 
-  void notifyOwner(Member owner, String roomId) {
+  void notifyOwner(Member owner, String roomId, BooleanSupplier stillOwner) {
     var target = this.selected;
     if (target == null || target.channelId().isEmpty()) {
       return;
@@ -130,14 +131,16 @@ final class DiscordRoomPanel implements AutoCloseable {
     // Queue behind initial publication, then send privately without blocking room creation or cleanup.
     this.submit(() -> {
       var active = this.published;
-      if (target != this.selected || active == null || active.target() != target || !owner.getGuild().getId().equals(target.guildId())) {
+      if (target != this.selected || active == null || active.target() != target || !owner.getGuild().getId().equals(target.guildId())
+          || !stillOwner.getAsBoolean()) {
         return;
       }
       String url = "https://discord.com/channels/" + target.guildId() + "/" + target.channelId() + "/" + active.messageId();
       String text = "Вы владелец голосовой комнаты <#" + roomId + ">. Пока вы в ней, управлять комнатой можно с панели или командой `/room`.";
       owner.getUser().openPrivateChannel().timeout(12, TimeUnit.SECONDS).submit()
           .thenCompose(dm -> dm.sendMessage(text).setAllowedMentions(Set.of()).setComponents(ActionRow.of(Button.link(url, "Перейти к панели")))
-              .addCheck(() -> this.selected == target && active.equals(this.published)).timeout(12, TimeUnit.SECONDS).submit())
+              .addCheck(() -> this.selected == target && active.equals(this.published) && stillOwner.getAsBoolean())
+              .timeout(12, TimeUnit.SECONDS).submit())
           .exceptionally(error -> {
             LOGGER.debug("Discord panel direct message unavailable");
             return null;

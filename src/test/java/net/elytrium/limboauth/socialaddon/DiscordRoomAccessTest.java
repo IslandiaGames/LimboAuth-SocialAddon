@@ -139,6 +139,24 @@ class DiscordRoomAccessTest {
   }
 
   @Test
+  void revoking_an_invite_after_a_moderator_bans_entry_removes_only_the_extra_visibility(@TempDir Path directory) throws IOException {
+    this.apply("hide", 0);
+    this.apply("allow", GUEST);
+    this.put(GUEST, true, VIEW | SPEAK, CONNECT);
+    this.apply("deny", GUEST);
+    this.check(GUEST, SPEAK, CONNECT);
+    assertThat(this.room.members().get(GUEST).granted()).isFalse();
+    this.room = this.persist(this.room, directory);
+    this.apply("deny", GUEST);
+    this.apply("show", 0);
+    assertThat(DiscordRoomAccess.plan(this.channel, this.room, "allow", GUEST).change()).isNull();
+    this.check(GUEST, SPEAK, CONNECT);
+    this.put(GUEST, true, SPEAK, 0);
+    this.apply("allow", GUEST);
+    this.check(GUEST, SPEAK | CONNECT | VIEW, 0);
+  }
+
+  @Test
   void granting_and_revoking_in_a_hidden_room_restores_only_the_original_view_grant() {
     this.put(GUEST, true, VIEW | CONNECT, SPEAK);
     this.apply("lock", 0);
@@ -179,6 +197,8 @@ class DiscordRoomAccessTest {
     var transfer = DiscordRoomAccess.plan(this.channel, this.room, "transfer", GUEST);
     var pending = this.persist(transfer.prepared(), directory);
     assertThat(pending.ownerId()).isEqualTo("40");
+    assertThat(pending.withoutPending()).isEqualTo(this.room);
+    assertThat(this.room.withoutPending()).isSameAs(this.room);
     assertThat(DiscordRoomAccess.recover(this.channel, pending)).isSameAs(pending);
     assertThat(transfer.matches(this.channel)).isFalse();
     transfer.change();

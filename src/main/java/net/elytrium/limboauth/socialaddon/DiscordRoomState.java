@@ -44,6 +44,10 @@ final class DiscordRoomState {
       members = members == null ? Map.of() : Map.copyOf(members);
     }
 
+    Room withoutPending() {
+      return this.pending == null ? this : new Room(this.guildId, this.ownerId, this.beforeLock, this.beforeHide, this.members, null);
+    }
+
     Room prepare(Room next, Map<Long, Delta> changes) {
       return new Room(this.guildId, this.ownerId, this.beforeLock, this.beforeHide, this.members, new Pending(next, changes));
     }
@@ -51,7 +55,7 @@ final class DiscordRoomState {
 
   record Access(boolean member, boolean allowed, boolean denied) { }
 
-  record MemberRule(boolean granted, boolean visibleBefore) { }
+  record MemberRule(boolean granted, boolean visibleBefore, boolean deniedBefore) { }
 
   record Delta(boolean member, long mask, long allow, long deny) { }
 

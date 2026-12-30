@@ -257,7 +257,7 @@ final class DiscordVoiceRooms extends ListenerAdapter implements AutoCloseable {
       return;
     }
     var source = guild.getVoiceChannelById(expected.channelId());
-    if (source == null || !available(source)) {
+    if (source == null || !available(source) || this.awaitingTransfer(guild, member.getId())) {
       return;
     }
     var owned = this.state.owned(guild.getId(), member.getId());
@@ -280,7 +280,7 @@ final class DiscordVoiceRooms extends ListenerAdapter implements AutoCloseable {
         await(move.addCheck(() -> this.waiting(guild, member, expected)));
         this.moving.put(destination.getId(), System.nanoTime() + GATEWAY_DELAY);
         if (owned.isEmpty()) {
-          this.panel.notifyOwner(member, destination.getId());
+          this.notifyOwner(member, destination.getId());
         }
         return;
       }
@@ -402,7 +402,7 @@ final class DiscordVoiceRooms extends ListenerAdapter implements AutoCloseable {
         this.expect(channel, updated -> updated.getUserLimit() == limit);
         return request.limit() == 0 ? "Лимит снят." : "Лимит участников установлен на " + request.limit() + ".";
       case "kick":
-        return this.kick(request);
+        return this.kick(request, channel);
       case "lock":
       case "unlock":
       case "hide":
@@ -429,39 +429,63 @@ final class DiscordVoiceRooms extends ListenerAdapter implements AutoCloseable {
     this.edits.put(channel.getId(), new Edit(applied, System.nanoTime() + GATEWAY_DELAY));
   }
 
-  private String kick(Request request) {
+  private String kick(Request request, VoiceChannel channel) {
     var guild = request.guild();
     var target = guild.getMemberById(request.targetId());
     if (target == null || target.getId().equals(request.actor().getId()) || !present(target, request.channelId())
-        || protectedMember(target)) {
+        || protectedMember(channel, target)) {
       return "Выберите другого участника своей комнаты.";
     }
     var kick = guild.kickVoiceMember(target);
     await(kick.addCheck(() -> this.ownerPresent(request) && guild.getMemberById(request.targetId()) == target
-        && present(target, request.channelId()) && !protectedMember(target)));
+        && present(target, request.channelId()) && !protectedMember(channel, target)));
     return "Участник отключён от комнаты.";
   }
 
-  private static boolean protectedMember(Member target) {
+  private static boolean protectedMember(VoiceChannel channel, Member target) {
     return target.getUser().isBot() || target.isOwner() || target.hasPermission(Permission.ADMINISTRATOR)
         || target.hasPermission(Permission.MANAGE_SERVER) || target.hasPermission(Permission.MANAGE_CHANNEL)
         || target.hasPermission(Permission.MANAGE_ROLES) || target.hasPermission(Permission.MODERATE_MEMBERS)
         || target.hasPermission(Permission.VOICE_MOVE_OTHERS) || target.hasPermission(Permission.VOICE_MUTE_OTHERS)
-        || target.hasPermission(Permission.VOICE_DEAF_OTHERS);
+        || target.hasPermission(Permission.VOICE_DEAF_OTHERS) || target.hasPermission(channel, Permission.MANAGE_CHANNEL)
+        || target.hasPermission(channel, Permission.MANAGE_PERMISSIONS) || target.hasPermission(channel, Permission.VOICE_MOVE_OTHERS)
+        || target.hasPermission(channel, Permission.VOICE_MUTE_OTHERS) || target.hasPermission(channel, Permission.VOICE_DEAF_OTHERS);
   }
 
   private Room recover(VoiceChannel channel, Room saved) throws IOException {
     var recovered = DiscordRoomAccess.recover(channel, saved);
+    if (recovered == saved && saved.pending() != null && !saved.ownerId().equals(saved.pending().next().ownerId()) && !this.pending(channel)) {
+      // The gateway did not confirm the transfer. Discard its claim before letting the guest create another room.
+      recovered = saved.withoutPending();
+    }
     if (recovered != saved) {
       this.save(channel.getId(), recovered);
+      this.ownerChanged(channel, saved, recovered);
     }
     return recovered;
   }
 
-  private boolean eligible(VoiceChannel room, Room saved, Member target) {
+  // A transfer can succeed even if Discord loses the HTTP response. Check it before assigning another room.
+  private boolean awaitingTransfer(Guild guild, String userId) throws IOException {
+    for (String id : this.state.ids()) {
+      var room = this.state.get(id);
+      var pending = room.pending();
+      if (pending == null || !guild.getId().equals(room.guildId()) || !userId.equals(pending.next().ownerId()) || userId.equals(room.ownerId())) {
+        continue;
+      }
+      var channel = guild.getVoiceChannelById(id);
+      if (channel != null && this.recover(channel, room).pending() != null) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private boolean eligible(VoiceChannel room, Room saved, Member target) throws IOException {
     var rule = saved.members().get(target.getIdLong());
     return !target.getUser().isBot() && !target.isPending() && present(target, room.getId())
-        && (rule == null || rule.granted()) && this.state.owned(saved.guildId(), target.getId()).isEmpty();
+        && (rule == null || rule.granted()) && !this.awaitingTransfer(room.getGuild(), target.getId())
+        && this.state.owned(saved.guildId(), target.getId()).isEmpty();
   }
 
   private void transferIfAbsent(VoiceChannel room, Room saved) throws IOException {
@@ -505,7 +529,7 @@ final class DiscordVoiceRooms extends ListenerAdapter implements AutoCloseable {
       return "Выберите другого участника сервера.";
     }
     boolean deny = "deny".equals(action);
-    if (deny && protectedMember(target)) {
+    if (deny && protectedMember(channel, target)) {
       return "Нельзя ограничить доступ администрации.";
     }
     if (transfer && !this.eligible(channel, saved, target)) {
@@ -516,16 +540,16 @@ final class DiscordVoiceRooms extends ListenerAdapter implements AutoCloseable {
     }
     var plan = DiscordRoomAccess.plan(channel, saved, action, target.getIdLong());
     boolean applied = this.apply(channel, saved, plan, () -> this.ownerPresent(request)
-        && (!transfer || present(target, channel.getId())) && (!deny || !protectedMember(target))
+        && (!transfer || present(target, channel.getId())) && (!deny || !protectedMember(channel, target))
         && (!"allow".equals(action) || canJoin(guild, target, this.settings.channelId())));
     if (!applied) {
       return RETRY;
     }
     var rule = plan.next().members().get(target.getIdLong());
     if (deny && rule != null && !rule.granted() && present(target, channel.getId())
-        && this.ownerPresent(request) && !protectedMember(target)) {
+        && this.ownerPresent(request) && !protectedMember(channel, target)) {
       try {
-        this.kick(request);
+        this.kick(request, channel);
       } catch (RuntimeException error) {
         return plan.message() + " Не удалось отключить участника.";
       }
@@ -543,26 +567,35 @@ final class DiscordVoiceRooms extends ListenerAdapter implements AutoCloseable {
     }
     var change = plan.change();
     if (change != null) {
-      this.expect(channel, plan::matches);
       try {
         await(change.addCheck(valid));
       } catch (CancellationException cancelled) {
-        this.edits.remove(id);
         this.save(id, saved);
         return false;
+      } catch (RuntimeException error) {
+        this.expect(channel, plan::matches);
+        throw error;
       }
       this.expect(channel, plan::matches);
     }
     if (!plan.next().equals(plan.prepared())) {
       this.save(id, plan.next());
     }
-    if (!saved.ownerId().equals(plan.next().ownerId())) {
-      var owner = channel.getGuild().getMemberById(plan.next().ownerId());
+    this.ownerChanged(channel, saved, plan.next());
+    return true;
+  }
+
+  private void ownerChanged(VoiceChannel channel, Room previous, Room next) {
+    if (!previous.ownerId().equals(next.ownerId())) {
+      var owner = channel.getGuild().getMemberById(next.ownerId());
       if (owner != null) {
-        this.panel.notifyOwner(owner, id);
+        this.notifyOwner(owner, channel.getId());
       }
     }
-    return true;
+  }
+
+  private void notifyOwner(Member owner, String id) {
+    this.panel.notifyOwner(owner, id, () -> this.owns(id, owner.getId()));
   }
 
   private boolean submit(Task task) {
