@@ -17,7 +17,6 @@
 
 package net.elytrium.limboauth.socialaddon;
 
-import java.util.List;
 import java.util.Set;
 import java.util.function.BiPredicate;
 import java.util.function.Consumer;
@@ -27,7 +26,6 @@ import net.dv8tion.jda.api.events.interaction.component.EntitySelectInteractionE
 import net.dv8tion.jda.api.hooks.ListenerAdapter;
 import net.dv8tion.jda.api.interactions.callbacks.IReplyCallback;
 import net.dv8tion.jda.api.interactions.components.ActionRow;
-import net.dv8tion.jda.api.interactions.components.buttons.Button;
 import net.dv8tion.jda.api.interactions.components.selections.EntitySelectMenu;
 import net.dv8tion.jda.api.interactions.components.text.TextInput;
 import net.dv8tion.jda.api.interactions.components.text.TextInputStyle;
@@ -37,9 +35,9 @@ import org.jetbrains.annotations.NotNull;
 
 final class DiscordRoomControls extends ListenerAdapter {
 
-  private static final String PREFIX = "islandia:room:";
+  static final String PREFIX = "islandia:room:";
   private static final Set<String> MEMBERS = Set.of("allow", "deny", "transfer", "kick");
-  private static final Set<String> DIRECT = Set.of("lock", "unlock", "hide", "show");
+  private static final Set<String> DIRECT = Set.of("entry", "visibility", "lock", "unlock", "hide", "show");
   private static final Set<String> FORMS = Set.of("name", "limit");
   private final Consumer<Request> handler;
   private final BiPredicate<String, String> owns;
@@ -61,15 +59,6 @@ final class DiscordRoomControls extends ListenerAdapter {
     this.handler = handler;
     this.owns = owns;
     this.panel = panel;
-  }
-
-  static List<ActionRow> rows() {
-    return List.of(
-        ActionRow.of(Button.primary(PREFIX + "name", "Название"), Button.primary(PREFIX + "limit", "Лимит")),
-        ActionRow.of(Button.secondary(PREFIX + "lock", "Закрыть"), Button.secondary(PREFIX + "unlock", "Открыть"),
-            Button.secondary(PREFIX + "hide", "Скрыть"), Button.secondary(PREFIX + "show", "Показать")),
-        ActionRow.of(Button.success(PREFIX + "allow", "Разрешить"), Button.danger(PREFIX + "deny", "Запретить"),
-            Button.primary(PREFIX + "transfer", "Передать"), Button.danger(PREFIX + "kick", "Выгнать")));
   }
 
   @Override

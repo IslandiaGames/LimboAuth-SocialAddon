@@ -20,6 +20,8 @@ package net.elytrium.limboauth.socialaddon;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyCollection;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.doReturn;
@@ -34,6 +36,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -42,12 +45,15 @@ import java.util.function.BooleanSupplier;
 import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.Permission;
 import net.dv8tion.jda.api.entities.Guild;
+import net.dv8tion.jda.api.entities.Icon;
 import net.dv8tion.jda.api.entities.Member;
 import net.dv8tion.jda.api.entities.Message;
 import net.dv8tion.jda.api.entities.MessageHistory;
+import net.dv8tion.jda.api.entities.SelfUser;
 import net.dv8tion.jda.api.entities.User;
 import net.dv8tion.jda.api.entities.channel.concrete.PrivateChannel;
 import net.dv8tion.jda.api.entities.channel.concrete.TextChannel;
+import net.dv8tion.jda.api.entities.emoji.ApplicationEmoji;
 import net.dv8tion.jda.api.exceptions.ErrorResponseException;
 import net.dv8tion.jda.api.interactions.components.ActionRow;
 import net.dv8tion.jda.api.requests.ErrorResponse;
@@ -97,7 +103,7 @@ class DiscordRoomPanelTest {
     when(this.message.getAuthor()).thenReturn(author);
     when(this.message.getChannelId()).thenReturn("20");
     when(this.message.getId()).thenReturn("30");
-    var rows = DiscordRoomControls.rows();
+    var rows = DiscordPanelView.render("70", Map.of(), false).rows();
     when(this.message.getActionRows()).thenReturn(rows);
     when(this.message.getButtons()).thenReturn(rows.stream().flatMap(row -> row.getButtons().stream()).toList());
     when(this.channel.sendMessage(anyString())).thenAnswer(invocation -> {
@@ -110,27 +116,58 @@ class DiscordRoomPanelTest {
   }
 
   @Test
+  void rich_panel_updates_the_same_post_when_the_voice_lobby_changes_and_preserves_receipts() throws IOException {
+    var self = mock(SelfUser.class);
+    when(this.channel.getJDA()).thenReturn(this.client);
+    when(this.client.getSelfUser()).thenReturn(self);
+    when(self.getId()).thenReturn("90");
+    when(this.bot.hasPermission(this.channel, Permission.MESSAGE_EMBED_LINKS)).thenReturn(true);
+    var unavailable = result(List.<ApplicationEmoji>of());
+    when(unavailable.submit()).thenReturn(CompletableFuture.failedFuture(new IOException()));
+    when(this.client.retrieveApplicationEmojis()).thenReturn(unavailable);
+    when(this.channel.sendMessageEmbeds(anyCollection())).thenReturn(this.send);
+    var view = DiscordPanelView.render("70", Map.of(), true);
+    when(this.message.getContentRaw()).thenReturn("");
+    when(this.message.getEmbeds()).thenReturn(view.embeds());
+    assertThat(this.messages.ensure(this.channel, "70", () -> true)).isEqualTo("30");
+    verify(this.channel).sendMessageEmbeds(view.embeds());
+    verify(this.send).setAllowedMentions(Set.of());
+    assertThat(this.messages.ensure(this.channel, "70", () -> true)).isEqualTo("30");
+    verify(this.message, never()).editMessageEmbeds(anyCollection());
+    var edit = mock(MessageEditAction.class, RETURNS_SELF);
+    when(edit.submit()).thenReturn(CompletableFuture.completedFuture(this.message));
+    when(this.message.editMessageEmbeds(anyCollection())).thenReturn(edit);
+    assertThat(this.messages.ensure(this.channel, "71", () -> true)).isEqualTo("30");
+    verify(this.message).editMessageEmbeds(DiscordPanelView.render("71", Map.of(), true).embeds());
+    verify(edit).setContent("");
+    verify(edit).setAllowedMentions(Set.of());
+    verify(this.send).submit();
+    verify(this.client).retrieveApplicationEmojis();
+    verify(this.client, never()).createApplicationEmoji(anyString(), any(Icon.class));
+  }
+
+  @Test
   void reuse_message_after_restart_and_refresh_outdated_copy_without_posting() throws IOException {
-    assertThat(this.messages.ensure(this.channel, () -> true)).isEqualTo("30");
+    assertThat(this.messages.ensure(this.channel, "70", () -> true)).isEqualTo("30");
     var restarted = new DiscordPanelMessages(this.file);
-    assertThat(restarted.ensure(this.channel, () -> true)).isEqualTo("30");
+    assertThat(restarted.ensure(this.channel, "70", () -> true)).isEqualTo("30");
     verify(this.message, never()).editMessage(anyString());
     var edit = mock(MessageEditAction.class, RETURNS_SELF);
     when(edit.submit()).thenReturn(CompletableFuture.completedFuture(this.message));
     when(this.message.editMessage(anyString())).thenReturn(edit);
     when(this.message.getContentRaw()).thenReturn("Предыдущая версия");
 
-    assertThat(restarted.ensure(this.channel, () -> true)).isEqualTo("30");
+    assertThat(restarted.ensure(this.channel, "70", () -> true)).isEqualTo("30");
     verify(this.send).submit();
     verify(this.send).setAllowedMentions(Set.of());
-    verify(this.send).setComponents(DiscordRoomControls.rows());
+    verify(this.send).setComponents(DiscordPanelView.render("70", Map.of(), false).rows());
     verify(edit).submit();
     verify(this.history).retrievePast(100);
   }
 
   @Test
   void replace_deleted_message_only_after_confirmed_unknown_message() throws IOException {
-    this.messages.ensure(this.channel, () -> true);
+    this.messages.ensure(this.channel, "70", () -> true);
     var error = mock(ErrorResponseException.class);
     when(error.getErrorResponse()).thenReturn(ErrorResponse.UNKNOWN_MESSAGE);
     RestAction<Message> lookup = result(this.message);
@@ -138,10 +175,10 @@ class DiscordRoomPanelTest {
         .thenReturn(CompletableFuture.failedFuture(error));
     when(this.channel.retrieveMessageById("30")).thenReturn(lookup);
 
-    assertThatThrownBy(() -> this.messages.ensure(this.channel, () -> true)).isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() -> this.messages.ensure(this.channel, "70", () -> true)).isInstanceOf(IllegalStateException.class);
     verify(this.send).submit();
     when(this.message.getId()).thenReturn("31");
-    assertThat(this.messages.ensure(this.channel, () -> true)).isEqualTo("31");
+    assertThat(this.messages.ensure(this.channel, "70", () -> true)).isEqualTo("31");
     verify(this.send, times(2)).submit();
   }
 
@@ -149,9 +186,9 @@ class DiscordRoomPanelTest {
   void reuse_saved_nonce_when_discord_loses_the_send_response() throws IOException {
     when(this.send.submit()).thenReturn(CompletableFuture.failedFuture(new IOException()))
         .thenReturn(CompletableFuture.completedFuture(this.message));
-    assertThatThrownBy(() -> this.messages.ensure(this.channel, () -> true)).isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() -> this.messages.ensure(this.channel, "70", () -> true)).isInstanceOf(IllegalStateException.class);
 
-    assertThat(new DiscordPanelMessages(this.file).ensure(this.channel, () -> true)).isEqualTo("30");
+    assertThat(new DiscordPanelMessages(this.file).ensure(this.channel, "70", () -> true)).isEqualTo("30");
     var nonces = ArgumentCaptor.forClass(String.class);
     verify(this.send, times(2)).setNonce(nonces.capture());
     assertThat(nonces.getAllValues()).containsOnly(nonces.getValue());
@@ -175,8 +212,8 @@ class DiscordRoomPanelTest {
     when(edit.submit()).thenReturn(CompletableFuture.completedFuture(this.message));
     when(this.message.editMessage(anyString())).thenReturn(edit);
 
-    assertThat(this.messages.ensure(this.channel, () -> true)).isEmpty();
-    assertThat(this.messages.ensure(this.channel, () -> true)).isEqualTo("30");
+    assertThat(this.messages.ensure(this.channel, "70", () -> true)).isEmpty();
+    assertThat(this.messages.ensure(this.channel, "70", () -> true)).isEqualTo("30");
     verify(this.send, never()).submit();
     verify(other, never()).delete();
     verify(other, never()).editMessage(anyString());
@@ -190,7 +227,7 @@ class DiscordRoomPanelTest {
         """;
     Files.writeString(this.file, invalid);
 
-    assertThatThrownBy(() -> this.messages.ensure(this.channel, () -> true)).isInstanceOf(IOException.class);
+    assertThatThrownBy(() -> this.messages.ensure(this.channel, "70", () -> true)).isInstanceOf(IOException.class);
     assertThat(Files.readString(this.file)).isEqualTo(invalid);
     verify(this.channel, never()).sendMessage(anyString());
     verify(this.channel, never()).retrieveMessageById(anyString());
@@ -204,10 +241,10 @@ class DiscordRoomPanelTest {
     when(this.history.retrievePast(100)).thenReturn(lookup);
 
     try (var panel = new DiscordRoomPanel(() -> this.client, this.file)) {
-      panel.select("10", "20");
+      panel.select("10", "20", "70");
       await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> verify(lookup).submit());
-      panel.select("10", "");
-      panel.select("10", "20");
+      panel.select("10", "", "");
+      panel.select("10", "20", "70");
       pending.complete(List.of());
 
       await().atMost(5, TimeUnit.SECONDS).until(() -> panel.matches("10", "20", "30"));
@@ -218,7 +255,7 @@ class DiscordRoomPanelTest {
 
   @Test
   void do_not_delete_a_foreign_message_even_if_it_has_the_same_buttons_and_saved_id() throws IOException {
-    this.messages.ensure(this.channel, () -> true);
+    this.messages.ensure(this.channel, "70", () -> true);
     when(this.message.getAuthor().getId()).thenReturn("91");
 
     this.messages.retire(this.client, "", () -> true);
@@ -233,7 +270,7 @@ class DiscordRoomPanelTest {
     when(this.message.delete()).thenReturn(deletion);
     try (var panel = new DiscordRoomPanel(() -> this.client, this.file)) {
       assertThat(panel.channels("10")).containsExactly(new DiscordVoiceRooms.Option("20", "управление", "", true));
-      panel.select("10", "20");
+      panel.select("10", "20", "70");
       await().atMost(5, TimeUnit.SECONDS).until(() -> panel.matches("10", "20", "30"));
       assertThat(panel.matches("11", "20", "30")).isFalse();
       assertThat(panel.matches("10", "21", "30")).isFalse();
@@ -241,7 +278,7 @@ class DiscordRoomPanelTest {
       when(this.bot.hasPermission(this.channel, Permission.VIEW_CHANNEL, Permission.MESSAGE_SEND, Permission.MESSAGE_HISTORY)).thenReturn(false);
       assertThat(panel.channels("10")).containsExactly(new DiscordVoiceRooms.Option("20", "управление", "", false));
 
-      panel.select("10", "");
+      panel.select("10", "", "");
       assertThat(panel.matches("10", "20", "30")).isFalse();
       await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> verify(deletion).submit());
     }
@@ -263,7 +300,7 @@ class DiscordRoomPanelTest {
     when(direct.submit()).thenReturn(CompletableFuture.failedFuture(new IllegalStateException()));
 
     try (var panel = new DiscordRoomPanel(() -> this.client, this.file)) {
-      panel.select("10", "20");
+      panel.select("10", "20", "70");
       var stillOwner = new AtomicBoolean(true);
       panel.notifyOwner(owner, "50", stillOwner::get);
       await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> verify(direct).submit());

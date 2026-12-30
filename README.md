@@ -1,7 +1,7 @@
 # Islandia SocialAddon
 
 Fork of Elytrium LimboAuth SocialAddon, based on commit
-`1bd5d1a332f4ffc42bc1c84299e4c00cbab7093d`. Version: `1.0.11-islandia.19`.
+`1bd5d1a332f4ffc42bc1c84299e4c00cbab7093d`. Version: `1.0.11-islandia.20`.
 
 ## Build and verification
 
@@ -209,7 +209,7 @@ The existing mock tests do not establish an end-to-end login latency improvement
 
 Build the fork with the pinned wrapper using JDK 21:
 `bash gradlew test check shadowJar`. Copy
-`build/libs/LimboAuth-SocialAddon-1.0.11-islandia.19.jar` into the disposable Velocity
+`build/libs/LimboAuth-SocialAddon-1.0.11-islandia.20.jar` into the disposable Velocity
 template's `plugins` directory, together with the matching SocialAddon config.
 The selector checks the actual plugin ID/version before removing previous copies.
 Changing source/version files alone does not update the deployed plugin. A
@@ -244,14 +244,21 @@ See `LICENSE` and the headers of source files.
 In Staff, open Discord, enable private voice rooms, choose the voice lobby and
 optionally choose an existing text channel for the shared controls. The bot needs
 View Channel, Send Messages and Read Message History in that text channel.
-Members need to be able to read it. The default for new rooms is four seats.
-A limit of 0 removes the cap.
+Give the bot Embed Links to show the two-column panel. Without it the same
+controls use a plain text guide. The bot uses the configured voice lobby mention,
+updates the existing post in place, and reuses eight application emojis named
+`islandia_room_*`. It uploads missing icons from the JAR without using guild
+emoji slots. Unicode symbols keep the panel usable if the application emoji
+service is unavailable. Members need to be able to read the panel channel.
+The default for new rooms is four seats. A limit of 0 removes the cap.
 
 One panel serves all owners. The bot sends the creator a private link when
 possible. Owners can also use the panel directly or keep using `/room` with
 DMs disabled. Button replies and member pickers are private. Only the current
-owner in the room can make changes. Closing affects entry and hiding affects
-visibility. A personal invitation grants both. A ban prevents re-entry and
+owner in the room can make changes. The first row edits the name and limit
+and independently toggles entry and visibility for that owner's room. The
+second row contains invite, ban, kick and transfer icons in that order.
+An invited member can see the room and enter it. A ban prevents re-entry and
 disconnects the guest, while a kick only disconnects them. The owner can pass
 control to an eligible guest. Leaving transfers ownership automatically when
 another eligible guest remains. Empty rooms are removed.

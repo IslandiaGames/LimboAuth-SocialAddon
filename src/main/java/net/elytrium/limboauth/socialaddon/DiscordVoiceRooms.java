@@ -132,7 +132,7 @@ final class DiscordVoiceRooms extends ListenerAdapter implements AutoCloseable {
     Settings updated;
     try {
       updated = Settings.parse(guildId, snapshot);
-      this.panel.select(updated.guildId(), updated.panelChannelId());
+      this.panel.select(updated.guildId(), updated.panelChannelId(), updated.channelId());
     } catch (RuntimeException error) {
       LOGGER.warn("Invalid Discord voice room settings, creation disabled");
       updated = Settings.DISABLED;
@@ -403,6 +403,8 @@ final class DiscordVoiceRooms extends ListenerAdapter implements AutoCloseable {
         return request.limit() == 0 ? "Лимит снят." : "Лимит участников установлен на " + request.limit() + ".";
       case "kick":
         return this.kick(request, channel);
+      case "entry":
+      case "visibility":
       case "lock":
       case "unlock":
       case "hide":

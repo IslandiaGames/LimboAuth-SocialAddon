@@ -63,6 +63,11 @@ final class DiscordRoomAccess {
   static Plan plan(VoiceChannel channel, Room saved, String action, long target) {
     var edit = new DiscordRoomAccess(channel, saved);
     switch (action) {
+      // Resolve both toggles here after recovery, on the serialized room worker.
+      case "entry":
+        return edit.beforeLock.isEmpty() ? edit.restrict(CONNECT, edit.beforeLock) : edit.restore(CONNECT, edit.beforeLock);
+      case "visibility":
+        return edit.beforeHide.isEmpty() ? edit.restrict(VIEW, edit.beforeHide) : edit.restore(VIEW, edit.beforeHide);
       case "lock":
         return edit.restrict(CONNECT, edit.beforeLock);
       case "unlock":

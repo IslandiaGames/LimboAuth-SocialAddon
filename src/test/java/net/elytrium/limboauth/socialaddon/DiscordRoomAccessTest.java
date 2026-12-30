@@ -84,6 +84,24 @@ class DiscordRoomAccessTest {
   }
 
   @Test
+  void toggles_follow_the_rooms_saved_state_and_leave_other_permissions_intact(@TempDir Path directory) throws IOException {
+    this.put(ROLE, false, CONNECT | SPEAK, 0);
+    this.apply("entry", 0);
+    this.check(EVERYONE, 0, CONNECT);
+    this.apply("visibility", 0);
+    this.check(EVERYONE, 0, CONNECT | VIEW);
+    this.room = this.persist(this.room, directory);
+    this.apply("entry", 0);
+    this.check(EVERYONE, 0, VIEW);
+    this.check(ROLE, CONNECT | SPEAK, 0);
+    this.apply("visibility", 0);
+    assertThat(this.overrides).containsOnlyKeys(ROLE);
+    this.apply("lock", 0);
+    this.apply("entry", 0);
+    assertThat(this.overrides).containsOnlyKeys(ROLE);
+  }
+
+  @Test
   void restores_legacy_locks_independently_of_visibility(@TempDir Path directory) throws IOException {
     var file = directory.resolve("rooms.json");
     Files.writeString(file, """

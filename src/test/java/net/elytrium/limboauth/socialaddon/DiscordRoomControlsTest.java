@@ -29,6 +29,7 @@ import static org.mockito.Mockito.when;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Consumer;
 import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.entities.GuildVoiceState;
@@ -40,6 +41,8 @@ import net.dv8tion.jda.api.events.interaction.component.ButtonInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.component.EntitySelectInteractionEvent;
 import net.dv8tion.jda.api.interactions.InteractionHook;
 import net.dv8tion.jda.api.interactions.callbacks.IReplyCallback;
+import net.dv8tion.jda.api.interactions.components.buttons.Button;
+import net.dv8tion.jda.api.interactions.components.buttons.ButtonStyle;
 import net.dv8tion.jda.api.interactions.modals.Modal;
 import net.dv8tion.jda.api.interactions.modals.ModalMapping;
 import net.dv8tion.jda.api.requests.restaction.interactions.ModalCallbackAction;
@@ -57,10 +60,44 @@ class DiscordRoomControlsTest {
       (guild, channel, message) -> "10".equals(guild) && "20".equals(channel) && "60".equals(message));
 
   @Test
-  void renders_all_ten_controls_without_any_personal_data() {
-    var ids = DiscordRoomControls.rows().stream().flatMap(row -> row.getButtons().stream()).map(button -> button.getId()).toList();
-    assertThat(ids).containsExactly("islandia:room:name", "islandia:room:limit", "islandia:room:lock", "islandia:room:unlock",
-        "islandia:room:hide", "islandia:room:show", "islandia:room:allow", "islandia:room:deny", "islandia:room:transfer", "islandia:room:kick");
+  void renders_two_neutral_rows_with_labels_only_on_room_settings() {
+    var view = DiscordPanelView.render("70", Map.of(), true);
+    assertThat(view.rows()).hasSize(2);
+    var top = view.rows().get(0).getButtons();
+    var bottom = view.rows().get(1).getButtons();
+    assertThat(top).extracting(Button::getId).containsExactly("islandia:room:name", "islandia:room:limit",
+        "islandia:room:entry", "islandia:room:visibility");
+    assertThat(top).extracting(Button::getLabel).containsExactly("Название", "Лимит", "Вход", "Видимость");
+    assertThat(bottom).extracting(Button::getId).containsExactly("islandia:room:allow", "islandia:room:deny",
+        "islandia:room:kick", "islandia:room:transfer");
+    assertThat(bottom).extracting(Button::getLabel).containsOnly("");
+    assertThat(view.rows()).flatExtracting(row -> row.getButtons()).allSatisfy(button -> {
+      assertThat(button.getStyle()).isEqualTo(ButtonStyle.SECONDARY);
+      assertThat(button.getEmoji()).isNotNull();
+    });
+    assertThat(view.text()).isEmpty();
+    var embed = view.embeds().get(0);
+    assertThat(embed.getTitle()).isEqualTo("Приватные комнаты");
+    assertThat(embed.getColorRaw()).isEqualTo(0x9186E8);
+    assertThat(embed.getDescription()).contains("<#70>");
+    assertThat(embed.getFooter().getText()).isEqualTo("Управление доступно только владельцу комнаты.");
+    assertThat(embed.getFields()).hasSize(2).allMatch(field -> field.isInline());
+    assertThat(embed.getFields().get(0).getName()).isEqualTo("Комната");
+    assertThat(embed.getFields().get(1).getName()).isEqualTo("Участники");
+    assertThat(embed.getFields().get(0).getValue()).containsSubsequence("**Название**", "**Лимит**", "**Вход**", "**Видимость**");
+    assertThat(embed.getFields().get(1).getValue()).containsSubsequence("**Разрешить**", "**Запретить**", "**Выгнать**", "**Передать**");
+  }
+
+  @Test
+  void entry_and_visibility_are_private_actions_for_the_current_room() {
+    var entry = this.button("entry");
+    var visibility = this.button("visibility");
+    this.controls.onButtonInteraction(entry);
+    this.controls.onButtonInteraction(visibility);
+    verify(entry).deferReply(true);
+    verify(visibility).deferReply(true);
+    assertThat(this.requests).extracting(Request::action).containsExactly("entry", "visibility");
+    assertThat(this.requests).extracting(Request::channelId).containsOnly("30");
   }
 
   @Test

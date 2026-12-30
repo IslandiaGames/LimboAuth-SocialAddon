@@ -49,7 +49,7 @@ final class DiscordRoomPanel implements AutoCloseable {
   private volatile Target selected;
   private volatile Published published;
 
-  private record Target(String guildId, String channelId) { }
+  private record Target(String guildId, String channelId, String lobbyId) { }
 
   private record Published(Target target, String messageId) { }
 
@@ -77,8 +77,8 @@ final class DiscordRoomPanel implements AutoCloseable {
     return channel.getGuild().getSelfMember().hasPermission(channel, Permission.VIEW_CHANNEL, Permission.MESSAGE_SEND, Permission.MESSAGE_HISTORY);
   }
 
-  void select(String guildId, String panelChannelId) {
-    var target = new Target(guildId, panelChannelId);
+  void select(String guildId, String panelChannelId, String lobbyId) {
+    var target = new Target(guildId, panelChannelId, lobbyId);
     if (!target.equals(this.selected)) {
       this.selected = target;
       this.maintain();
@@ -112,7 +112,7 @@ final class DiscordRoomPanel implements AutoCloseable {
       var guild = client.getGuildById(target.guildId());
       var channel = guild == null ? null : guild.getTextChannelById(target.channelId());
       if (channel != null && available(channel)) {
-        var id = this.messages.ensure(channel, () -> this.current(target, client));
+        var id = this.messages.ensure(channel, target.lobbyId(), () -> this.current(target, client));
         if (this.current(target, client)) {
           this.published = id.isEmpty() ? null : new Published(target, id);
         }

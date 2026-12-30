@@ -24,6 +24,7 @@ import com.google.gson.JsonParseException;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Clock;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
@@ -39,14 +40,9 @@ import net.dv8tion.jda.api.requests.ErrorResponse;
 // The panel worker serializes all reads, sends and changes to this registry.
 final class DiscordPanelMessages {
 
-  private static final String TEXT = "## Управление приватной комнатой\n"
-      + "Войдите в голосовой канал для создания комнат и выберите действие ниже. "
-      + "Панель управляет той комнатой, в которой вы сейчас находитесь.\n\n"
-      + "**Закрыть** запрещает вход, а **Скрыть** убирает комнату из списка каналов. "
-      + "Кнопка **Разрешить** открывает доступ выбранному участнику.\n\n"
-      + "Управлять комнатой может только владелец. Ответы бота видны только вам.";
   private static final int PAGE_SIZE = 100;
   private final Path file;
+  private final DiscordPanelIcons icons = new DiscordPanelIcons(Clock.systemUTC());
   private final Map<String, String> cursors = new HashMap<>();
   private Map<String, Entry> entries;
 
@@ -64,7 +60,7 @@ final class DiscordPanelMessages {
     this.file = file;
   }
 
-  String ensure(TextChannel channel, BooleanSupplier current) throws IOException {
+  String ensure(TextChannel channel, String lobbyId, BooleanSupplier current) throws IOException {
     this.load();
     String key = channel.getId();
     var saved = this.entries.get(key);
@@ -72,17 +68,23 @@ final class DiscordPanelMessages {
     if (!current.getAsBoolean() || this.cursors.containsKey(key)) {
       return "";
     }
-    var rows = DiscordRoomControls.rows();
+    boolean rich = channel.getGuild().getSelfMember().hasPermission(channel, Permission.MESSAGE_EMBED_LINKS);
+    var view = DiscordPanelView.render(lobbyId, rich ? this.icons.resolve(channel.getJDA(), current) : Map.of(), rich);
+    if (!current.getAsBoolean()) {
+      return "";
+    }
     if (message == null) {
       // Save the nonce before sending. Discord can accept a send even if its acknowledgement is lost.
       if (saved == null || !saved.id().isEmpty()) {
         saved = new Entry("", Long.toUnsignedString(ThreadLocalRandom.current().nextLong()));
         this.store(key, saved);
       }
-      message = await(channel.sendMessage(TEXT).setComponents(rows).setAllowedMentions(Set.of())
-          .setNonce(saved.nonce()).addCheck(current));
-    } else if (!TEXT.equals(message.getContentRaw()) || !rows.equals(message.getActionRows())) {
-      await(message.editMessage(TEXT).setComponents(rows).setAllowedMentions(Set.of()).addCheck(current));
+      var send = rich ? channel.sendMessageEmbeds(view.embeds()) : channel.sendMessage(view.text());
+      message = await(send.setComponents(view.rows()).setAllowedMentions(Set.of()).setNonce(saved.nonce()).addCheck(current));
+    } else if (!view.text().equals(message.getContentRaw()) || !view.embeds().equals(message.getEmbeds())
+        || !view.rows().equals(message.getActionRows())) {
+      var edit = rich ? message.editMessageEmbeds(view.embeds()).setContent("") : message.editMessage(view.text()).setEmbeds(view.embeds());
+      await(edit.setComponents(view.rows()).setAllowedMentions(Set.of()).addCheck(current));
     }
     if (saved == null || !saved.id().equals(message.getId())) {
       this.store(key, new Entry(message.getId(), ""));
