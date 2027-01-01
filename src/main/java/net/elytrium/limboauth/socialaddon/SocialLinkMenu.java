@@ -115,8 +115,12 @@ public final class SocialLinkMenu {
     return this.links.map(service -> service.admitted(player)).orElse(true);
   }
 
+  public boolean hasAnnouncement() {
+    return !this.announcement.equals(Component.empty()) && !this.contacts.isEmpty();
+  }
+
   public boolean isAnnouncementAvailable() {
-    return !this.announcement.equals(Component.empty()) && !this.resolveContacts().isEmpty();
+    return this.hasAnnouncement() && !this.resolveContacts().isEmpty();
   }
 
   public Component usage(Player player, String alias) {

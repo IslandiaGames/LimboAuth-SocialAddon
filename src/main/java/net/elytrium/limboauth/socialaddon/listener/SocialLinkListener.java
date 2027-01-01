@@ -19,6 +19,7 @@ package net.elytrium.limboauth.socialaddon.listener;
 
 import com.velocitypowered.api.event.Subscribe;
 import com.velocitypowered.api.event.connection.DisconnectEvent;
+import com.velocitypowered.api.event.player.PlayerChannelRegisterEvent;
 import com.velocitypowered.api.event.player.ServerPostConnectEvent;
 import com.velocitypowered.api.proxy.Player;
 import java.sql.SQLException;
@@ -36,11 +37,22 @@ import net.elytrium.limboauth.socialaddon.model.SocialPlayer;
 import net.elytrium.limboauth.socialaddon.model.SocialPlayer.DatabaseField;
 import net.elytrium.limboauth.thirdparty.com.j256.ormlite.dao.Dao;
 import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.event.ClickEvent;
 import net.kyori.adventure.text.format.NamedTextColor;
+import net.kyori.adventure.text.format.TextDecoration;
 import org.slf4j.Logger;
 
 /** Shows account links only after authentication and the first real server connection. */
 public final class SocialLinkListener {
+
+  private static final String MELLOW_CHANNEL = "mellow:islandia";
+  private static final Component MELLOW_INVITATION = Component.empty()
+      .append(Component.text("Mellow Client", NamedTextColor.LIGHT_PURPLE, TextDecoration.BOLD))
+      .append(Component.text(" — наш клиент для комфортной игры на Islandia", NamedTextColor.GRAY))
+      .append(Component.newline())
+      .append(Component.text("Скачать ", NamedTextColor.WHITE))
+      .append(Component.text("» ", NamedTextColor.DARK_GRAY))
+      .append(Component.text("mellow-client.ru", NamedTextColor.AQUA).clickEvent(ClickEvent.openUrl("https://mellow-client.ru/")));
 
   private final Dao<SocialPlayer, String> players;
   private final SocialLinkMenu menu;
@@ -58,9 +70,16 @@ public final class SocialLinkListener {
   }
 
   @Subscribe
+  public void onChannelRegister(final PlayerChannelRegisterEvent event) {
+    if (event.getChannels().stream().anyMatch(channel -> MELLOW_CHANNEL.equals(channel.getId()))) {
+      this.cache.registeredMellow(event.getPlayer());
+    }
+  }
+
+  @Subscribe
   public void onServerConnected(final ServerPostConnectEvent event) {
     if (event.getPreviousServer() == null && event.getPlayer().isActive()) {
-      this.cache.greet(event.getPlayer());
+      this.cache.greet(event.getPlayer(), this.menu.hasAnnouncement());
     }
   }
 
@@ -94,6 +113,13 @@ public final class SocialLinkListener {
         this.cache.disconnect(player);
       } else if (this.menu.ready(player) && this.menu.isAnnouncementAvailable()) {
         this.cache.request(player, Optional.empty()).ifPresent(this::invite);
+      }
+    }
+    for (final var player : this.cache.waitingForClient()) {
+      if (!player.isActive()) {
+        this.cache.disconnect(player);
+      } else if (this.menu.ready(player) && this.cache.claimInvitation(player) && player.isActive()) {
+        player.sendMessage(MELLOW_INVITATION);
       }
     }
   }

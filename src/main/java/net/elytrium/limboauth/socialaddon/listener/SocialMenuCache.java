@@ -30,7 +30,13 @@ interface SocialMenuCache {
 
   record Lookup(Player player, Optional<Set<DatabaseField>> cached) { }
 
-  void greet(Player player);
+  void greet(Player player, boolean announceLinks);
+
+  void registeredMellow(Player player);
+
+  List<Player> waitingForClient();
+
+  boolean claimInvitation(Player player);
 
   List<Player> waiting();
 

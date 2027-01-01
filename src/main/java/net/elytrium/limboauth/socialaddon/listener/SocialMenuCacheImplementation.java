@@ -27,12 +27,15 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 import net.elytrium.limboauth.socialaddon.model.SocialPlayer.DatabaseField;
 
-/** One monitor protects both indexes. A reconnect must never inherit another connection's lookup or checkmarks. */
+/** One monitor protects the connection indexes. A reconnect must never inherit another connection's lookup or checkmarks. */
 final class SocialMenuCacheImplementation implements SocialMenuCache {
 
   private static final long CONTACT_WAIT_NANOS = TimeUnit.MINUTES.toNanos(2);
+  // Limbo can consume the initial REGISTER. Mellow retries in PLAY after two seconds.
+  private static final long REGISTRATION_GRACE_NANOS = TimeUnit.SECONDS.toNanos(3);
   private static final long STATUS_TTL_NANOS = TimeUnit.MINUTES.toNanos(1);
   private final Map<Player, Long> greetings = new IdentityHashMap<>();
+  private final Map<Player, Long> invitations = new IdentityHashMap<>();
   private final Map<Player, Session> sessions = new IdentityHashMap<>();
   private final LongSupplier clock;
   private boolean closed;
@@ -42,10 +45,48 @@ final class SocialMenuCacheImplementation implements SocialMenuCache {
   }
 
   @Override
-  public synchronized void greet(final Player player) {
-    if (!this.closed && !this.sessions.containsKey(player)) {
-      this.greetings.putIfAbsent(player, this.clock.getAsLong() + CONTACT_WAIT_NANOS);
+  public synchronized void greet(final Player player, final boolean announceLinks) {
+    if (this.closed || !player.isActive()) {
+      return;
     }
+    final var session = this.sessions.computeIfAbsent(player, ignored -> new Session());
+    if (session.connected) {
+      return;
+    }
+    session.connected = true;
+    final long now = this.clock.getAsLong();
+    if (announceLinks) {
+      this.greetings.put(player, now + CONTACT_WAIT_NANOS);
+    }
+    if (!session.mellow) {
+      this.invitations.put(player, now + REGISTRATION_GRACE_NANOS);
+    }
+  }
+
+  @Override
+  public synchronized void registeredMellow(final Player player) {
+    if (!this.closed && player.isActive()) {
+      this.sessions.computeIfAbsent(player, ignored -> new Session()).mellow = true;
+      this.invitations.remove(player);
+    }
+  }
+
+  @Override
+  public synchronized List<Player> waitingForClient() {
+    return List.copyOf(this.invitations.keySet());
+  }
+
+  @Override
+  public synchronized boolean claimInvitation(final Player player) {
+    final var deadline = this.invitations.get(player);
+    final var session = this.sessions.get(player);
+    // A menu can be reading links or sending its buttons long after the registration window.
+    if (deadline == null || this.clock.getAsLong() - deadline < 0 || this.greetings.containsKey(player)
+        || session == null || session.active.isPresent() || session.pending.isPresent()) {
+      return false;
+    }
+    this.invitations.remove(player);
+    return true;
   }
 
   @Override
@@ -130,6 +171,7 @@ final class SocialMenuCacheImplementation implements SocialMenuCache {
   @Override
   public synchronized void disconnect(final Player player) {
     this.greetings.remove(player);
+    this.invitations.remove(player);
     this.sessions.remove(player);
   }
 
@@ -137,6 +179,7 @@ final class SocialMenuCacheImplementation implements SocialMenuCache {
   public synchronized void close() {
     this.closed = true;
     this.greetings.clear();
+    this.invitations.clear();
     this.sessions.clear();
   }
 
@@ -147,6 +190,8 @@ final class SocialMenuCacheImplementation implements SocialMenuCache {
     private Optional<Snapshot> snapshot = Optional.empty();
     private Optional<Lookup> active = Optional.empty();
     private Optional<Request> pending = Optional.empty();
+    private boolean connected;
+    private boolean mellow;
     private boolean invalidated;
   }
 }

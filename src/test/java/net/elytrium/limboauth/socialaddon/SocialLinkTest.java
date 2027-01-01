@@ -27,9 +27,11 @@ import static org.mockito.Mockito.when;
 
 import com.velocitypowered.api.command.SimpleCommand;
 import com.velocitypowered.api.event.connection.DisconnectEvent;
+import com.velocitypowered.api.event.player.PlayerChannelRegisterEvent;
 import com.velocitypowered.api.event.player.ServerPostConnectEvent;
 import com.velocitypowered.api.network.ProtocolVersion;
 import com.velocitypowered.api.proxy.Player;
+import com.velocitypowered.api.proxy.messages.MinecraftChannelIdentifier;
 import com.velocitypowered.api.proxy.server.RegisteredServer;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -63,6 +65,7 @@ import net.kyori.adventure.text.TextComponent;
 import net.kyori.adventure.text.event.ClickEvent;
 import net.kyori.adventure.text.format.NamedTextColor;
 import net.kyori.adventure.text.format.TextColor;
+import net.kyori.adventure.text.format.TextDecoration;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
@@ -449,6 +452,92 @@ class SocialLinkTest {
 
   @Test
   @SuppressWarnings("unchecked")
+  void client_invitation_follows_linked_buttons_once_per_connection_and_only_the_domain_is_clickable() throws Exception {
+    final var settings = this.settings();
+    Settings.IMP.MAIN = settings.MAIN;
+    final Dao<SocialPlayer, String> dao = mock(Dao.class);
+    final var social = new SocialPlayer("fixture");
+    social.setDiscordID(12L);
+    social.setTelegramID(34L);
+    social.setVkID(56L);
+    when(dao.queryForId("fixture")).thenReturn(social);
+    final var clock = new AtomicLong();
+    final var listener = new SocialLinkListener(dao, this.menu(settings), mock(Logger.class), clock::get, Runnable::run);
+    final var player = player();
+    listener.onServerConnected(new ServerPostConnectEvent(player, null));
+    listener.retryPending();
+    verify(player).sendMessage(any(Component.class));
+    clock.addAndGet(TimeUnit.SECONDS.toNanos(4));
+    listener.retryPending();
+    listener.onServerConnected(new ServerPostConnectEvent(player, mock(RegisteredServer.class)));
+    listener.retryPending();
+    final var messages = ArgumentCaptor.forClass(Component.class);
+    verify(player, times(2)).sendMessage(messages.capture());
+    assertThat(text(messages.getAllValues().get(0))).contains("[Telegram ✓]", "[Discord ✓]", "[VK ✓]");
+    final var invitation = messages.getValue();
+    assertThat(text(invitation)).isEqualTo("Mellow Client — наш клиент для комфортной игры на Islandia\nСкачать » mellow-client.ru");
+    assertThat(color(invitation, "Mellow Client")).contains(NamedTextColor.LIGHT_PURPLE);
+    assertThat(invitation.children().get(0).decoration(TextDecoration.BOLD)).isEqualTo(TextDecoration.State.TRUE);
+    assertThat(color(invitation, "mellow-client.ru")).contains(NamedTextColor.AQUA);
+    assertThat(clicks(invitation)).containsExactly(ClickEvent.openUrl("https://mellow-client.ru/"));
+    assertThat(invitation.children().get(invitation.children().size() - 1).clickEvent()).isEqualTo(ClickEvent.openUrl("https://mellow-client.ru/"));
+    listener.request(player, "addsocial");
+    listener.retryPending();
+    verify(player, times(3)).sendMessage(any(Component.class));
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void channel_registration_before_or_after_connection_suppresses_only_that_connections_offer() throws Exception {
+    final Dao<SocialPlayer, String> dao = mock(Dao.class);
+    final var clock = new AtomicLong();
+    final var listener = new SocialLinkListener(dao, this.menu(this.settings()), mock(Logger.class), clock::get, Runnable::run);
+    final var channel = MinecraftChannelIdentifier.from("mellow:islandia");
+    final var before = player();
+    listener.onChannelRegister(new PlayerChannelRegisterEvent(before, List.of(channel)));
+    listener.onServerConnected(new ServerPostConnectEvent(before, null));
+    final var after = player();
+    listener.onServerConnected(new ServerPostConnectEvent(after, null));
+    listener.retryPending();
+    clock.addAndGet(TimeUnit.SECONDS.toNanos(2));
+    listener.onChannelRegister(new PlayerChannelRegisterEvent(after, List.of(channel)));
+    clock.addAndGet(TimeUnit.SECONDS.toNanos(2));
+    listener.retryPending();
+    verify(before).sendMessage(any(Component.class));
+    verify(after).sendMessage(any(Component.class));
+    final var disconnect = mock(DisconnectEvent.class);
+    when(disconnect.getPlayer()).thenReturn(after);
+    listener.onDisconnect(disconnect);
+    listener.onServerConnected(new ServerPostConnectEvent(after, null));
+    listener.onChannelRegister(new PlayerChannelRegisterEvent(after, List.of(MinecraftChannelIdentifier.from("example:client"))));
+    clock.addAndGet(TimeUnit.SECONDS.toNanos(4));
+    listener.retryPending();
+    verify(after, times(3)).sendMessage(any(Component.class));
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void client_invitation_waits_for_the_social_lookup_even_after_registration_grace() throws Exception {
+    final Dao<SocialPlayer, String> dao = mock(Dao.class);
+    final var clock = new AtomicLong();
+    final var listener = new SocialLinkListener(dao, this.menu(this.settings()), mock(Logger.class), clock::get, Runnable::run);
+    final var player = player();
+    when(dao.queryForId("fixture")).thenAnswer(invocation -> {
+      clock.addAndGet(TimeUnit.SECONDS.toNanos(10));
+      listener.retryPending();
+      verify(player, never()).sendMessage(any(Component.class));
+      return null;
+    });
+    listener.onServerConnected(new ServerPostConnectEvent(player, null));
+    listener.retryPending();
+    final var messages = ArgumentCaptor.forClass(Component.class);
+    verify(player, times(2)).sendMessage(messages.capture());
+    assertThat(text(messages.getAllValues().get(0))).contains("[Telegram]");
+    assertThat(text(messages.getValue())).startsWith("Mellow Client");
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
   void connection_event_returns_without_waiting_for_the_invitation_database() throws Exception {
     Settings settings = this.settings();
     Dao<SocialPlayer, String> dao = mock(Dao.class);
@@ -572,7 +661,7 @@ class SocialLinkTest {
 
   @Test
   @SuppressWarnings("unchecked")
-  void delayed_contacts_do_not_invite_after_disconnect_shutdown_or_timeout() throws Exception {
+  void delayed_social_contacts_expire_but_only_a_live_session_can_receive_the_client_offer() throws Exception {
     for (String scenario : List.of("disconnect", "shutdown", "timeout")) {
       Settings settings = this.settings();
       Settings.IMP.MAIN = settings.MAIN;
@@ -605,7 +694,13 @@ class SocialLinkTest {
       contacts.put(SocialPlayer.TELEGRAM_DB_FIELD, "https://t.me/discovered_bot");
       listener.retryPending();
       listener.retryPending();
-      verify(player, never()).sendMessage(any(Component.class));
+      if ("timeout".equals(scenario)) {
+        final var message = ArgumentCaptor.forClass(Component.class);
+        verify(player).sendMessage(message.capture());
+        assertThat(text(message.getValue())).startsWith("Mellow Client").doesNotContain("Telegram", "Discord", "VK");
+      } else {
+        verify(player, never()).sendMessage(any(Component.class));
+      }
       listener.stop();
     }
   }
